@@ -105,6 +105,15 @@ export class SpecificationPathError extends Error {
   }
 }
 
+const MAX_OMP_PREFLIGHT_CLEANUP_MS = 5_000;
+
+export class OmpPreflightNotQuiescedError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "OmpPreflightNotQuiescedError";
+  }
+}
+
 function normalizedHeading(title: string): string {
   return title.trim().replace(/\s+/g, " ").toLowerCase();
 }
@@ -192,21 +201,81 @@ export function parseAgentTaskMarkdown(markdown: string): AgentTaskSections {
   return sections;
 }
 
-const MARKDOWN_PATH = /(?:^|[\s("'`=<])((?:[A-Za-z]:[\\/]|(?:\.\.?[\\/])+|[./\\]{1,2})?[A-Za-z0-9_@%+~-]+(?:[\\/][A-Za-z0-9_.@%+~-]+)*\.md(?:#[A-Za-z0-9_.:/~-]+)?)(?=$|[\s)"'`>,])/gim;
-const MARKDOWN_ANGLE_PATH = /\]\(\s*<([^>\n]+\.md(?:#[^>\n]*)?)>\s*(?=\))/gim;
+const MARKDOWN_PATH_ATOM = /!?\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^)\n]*?)\s*\)|(`+)([^\n]*?)\2|^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?([^\n]*?\.md(?:[?#][^\s]*)?)[ \t]*$/gim;
+const MARKDOWN_CODE_SPAN = /(`+)([^\n]*?)\1/g;
+const URI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
+function isPermittedRemoteDocumentationUrl(candidate: string): boolean {
+  try {
+    const url = new URL(candidate);
+    return (url.protocol === "http:" || url.protocol === "https:") && /\.md$/i.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function hasUriScheme(value: string): boolean {
+  if (URI_SCHEME.test(value)) return true;
+  try {
+    return URI_SCHEME.test(decodeURIComponent(value));
+  } catch {
+    return false;
+  }
+}
 
 export function extractSpecificationPaths(specification: string): string[] {
   const paths: string[] = [];
   const seen = new Set<string>();
-  for (const expression of [MARKDOWN_ANGLE_PATH, MARKDOWN_PATH]) {
-    for (const match of specification.matchAll(expression)) {
-      const candidate = match[1].trim();
-      if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(candidate) || seen.has(candidate)) continue;
-      seen.add(candidate);
-      paths.push(candidate);
-    }
+  for (const match of specification.matchAll(MARKDOWN_PATH_ATOM)) {
+    const atom = (match[1] ?? match[3] ?? match[4]).trim();
+    const candidate = atom.startsWith("<") && atom.endsWith(">") ? atom.slice(1, -1) : atom;
+    if (!/\.md(?:[?#][^\s]*)?(?:$|\s)/i.test(candidate)) continue;
+    if (isPermittedRemoteDocumentationUrl(candidate) || seen.has(candidate)) continue;
+    seen.add(candidate);
+    paths.push(candidate);
   }
   return paths;
+}
+
+export function extractVerificationCommands(verificationMarkdown: string): string[] {
+  const commands: string[] = [];
+  const lines = verificationMarkdown.replace(/\r\n?/g, "\n").split("\n");
+  let fence: { marker: "`" | "~"; length: number } | undefined;
+
+  for (const line of lines) {
+    const fenceMatch = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0] as "`" | "~";
+      if (!fence) {
+        fence = { marker, length: fenceMatch[1].length };
+        continue;
+      }
+      if (
+        fence.marker === marker
+        && fenceMatch[1].length >= fence.length
+        && /^[ \t]*$/.test(fenceMatch[2])
+      ) {
+        fence = undefined;
+        continue;
+      }
+    }
+
+    if (fence) {
+      const command = line.trim();
+      if (command && !command.startsWith("#")) commands.push(command);
+      continue;
+    }
+
+    const listItem = /^\s*(?:[-+*]|\d+[.)])\s+(.+?)\s*$/.exec(line);
+    const source = listItem?.[1] ?? line;
+    const inline = [...source.matchAll(MARKDOWN_CODE_SPAN)]
+      .map((match) => match[2].trim())
+      .filter(Boolean);
+    if (inline.length) commands.push(...inline);
+    else if (listItem) commands.push(source.trim());
+  }
+
+  return commands;
 }
 
 function isOutside(root: string, target: string): boolean {
@@ -219,9 +288,17 @@ export async function validateSpecificationPaths(worktreePath: string, specifica
   const validated: string[] = [];
 
   for (const extracted of extractSpecificationPaths(specification)) {
-    const withoutFragment = extracted.split("#", 1)[0].replaceAll("\\", "/");
-    if (path.posix.isAbsolute(withoutFragment) || path.win32.isAbsolute(extracted)) {
+    if (/\s/.test(extracted)) {
+      throw new SpecificationPathError(extracted, "whitespace is not allowed in specification paths");
+    }
+    const fragment = extracted.indexOf("#");
+    const rawPath = fragment === -1 ? extracted : extracted.slice(0, fragment);
+    const withoutFragment = rawPath.replaceAll("\\", "/");
+    if (path.posix.isAbsolute(withoutFragment) || path.win32.isAbsolute(rawPath)) {
       throw new SpecificationPathError(extracted, "absolute paths are not allowed");
+    }
+    if (hasUriScheme(rawPath)) {
+      throw new SpecificationPathError(extracted, "absolute URI schemes are not allowed");
     }
     if (withoutFragment.split("/").includes("..")) {
       throw new SpecificationPathError(extracted, "path traversal is not allowed");
@@ -314,7 +391,7 @@ export function evaluateCheapIssueGates(issue: IssueExecutionContext): CheapIssu
 export const OMP_PREFLIGHT_SKILL_COMMAND = "/skill:issue-preflight";
 export const OMP_PREFLIGHT_TOOL_NAMES = ["read", "grep", "glob", "lsp"] as const;
 
-type OmpPreflightSession = Pick<
+export type OmpPreflightSession = Pick<
   AgentSession,
   "abort" | "dispose" | "isStreaming" | "promptCustomMessage" | "skills" | "subscribe"
 >;
@@ -345,23 +422,44 @@ export type OmpPreflightSessionFactory = (input: {
   worktreePath: string;
   sessionDir: string;
   sessionFile: string;
+  signal: AbortSignal;
 }) => Promise<OmpPreflightSession>;
+
+function abortReason(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason;
+  const error = new Error("OMP preflight aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw abortReason(signal);
+}
 
 async function createOmpPreflightSession(input: {
   worktreePath: string;
   sessionDir: string;
   sessionFile: string;
+  signal: AbortSignal;
 }): Promise<OmpPreflightSession> {
+  throwIfAborted(input.signal);
   await mkdir(input.sessionDir, { recursive: true, mode: 0o700 });
+  throwIfAborted(input.signal);
   const manager = await SessionManager.open(input.sessionFile, input.sessionDir, undefined, {
     initialCwd: input.worktreePath,
     suppressBreadcrumb: true,
   });
+  let session: OmpPreflightSession | undefined;
   try {
-    const { session } = await createAgentSession(buildOmpPreflightSdkOptions(input.worktreePath, manager));
+    throwIfAborted(input.signal);
+    session = (await createAgentSession(buildOmpPreflightSdkOptions(input.worktreePath, manager))).session;
+    if (input.signal.aborted) {
+      await session.dispose();
+      throwIfAborted(input.signal);
+    }
     return session;
   } catch (error) {
-    await manager.close();
+    if (!session) await manager.close();
     throw error;
   }
 }
@@ -381,6 +479,7 @@ export type RunOmpPreflightInput = {
   specPaths: readonly string[];
   sessionDir: string;
   timeoutMs: number;
+  signal?: AbortSignal;
   createSession?: OmpPreflightSessionFactory;
 };
 
@@ -395,25 +494,60 @@ function yieldedData(event: AgentSessionEvent): { data?: unknown; error?: string
   return { data: details.data };
 }
 
+function combineFailure(current: unknown | undefined, next: unknown, phase: string): unknown {
+  if (current === undefined || current === next) return current ?? next;
+  const currentMessage = current instanceof Error ? current.message : String(current);
+  const nextMessage = next instanceof Error ? next.message : String(next);
+  return new AggregateError([current, next], `${phase}: ${currentMessage}; ${nextMessage}`);
+}
+
 export async function runOmpPreflight(input: RunOmpPreflightInput): Promise<PreflightResult> {
   if (!Number.isInteger(input.timeoutMs) || input.timeoutMs <= 0) throw new Error("timeoutMs must be a positive integer");
 
+  const timeoutError = new Error("OMP preflight timed out");
+  const operationController = new AbortController();
+  const { promise: deadline, reject: rejectDeadline } = Promise.withResolvers<never>();
+  const timeout = setTimeout(() => {
+    operationController.abort(timeoutError);
+    rejectDeadline(timeoutError);
+  }, input.timeoutMs);
+
+  const { promise: cancellation, reject: rejectCancellation } = Promise.withResolvers<never>();
+  let externalAbort: unknown;
+  const onExternalAbort = () => {
+    externalAbort = abortReason(input.signal!);
+    if (!operationController.signal.aborted) operationController.abort(externalAbort);
+    rejectCancellation(externalAbort);
+  };
+  if (input.signal) {
+    if (input.signal.aborted) onExternalAbort();
+    else input.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const duringOperation = <T>(operation: Promise<T>): Promise<T> =>
+    Promise.race([deadline, cancellation, operation]);
+
   const sessionDir = path.resolve(input.sessionDir);
   const sessionFile = path.join(sessionDir, `preflight-${randomUUID()}.jsonl`);
-  const session = await (input.createSession ?? createOmpPreflightSession)({
-    worktreePath: input.worktreePath,
-    sessionDir,
-    sessionFile,
+  const factory = input.createSession ?? createOmpPreflightSession;
+  let session: OmpPreflightSession | undefined;
+  const sessionPromise = Promise.resolve().then(() => {
+    throwIfAborted(operationController.signal);
+    return factory({
+      worktreePath: input.worktreePath,
+      sessionDir,
+      sessionFile,
+      signal: operationController.signal,
+    });
   });
-  let output: { data?: unknown; error?: string } | undefined;
-  let resolveTerminal!: () => void;
-  const terminal = new Promise<void>((resolve) => {
-    resolveTerminal = resolve;
-  });
-  let unsubscribe = () => {};
-  let timeout: ReturnType<typeof setTimeout> | undefined;
 
+  let output: { data?: unknown; error?: string } | undefined;
+  const { promise: terminal, resolve: resolveTerminal } = Promise.withResolvers<void>();
+  let unsubscribe = () => {};
+  let failure: unknown;
+  let result: PreflightResult | undefined;
   try {
+    session = await duringOperation(sessionPromise);
     unsubscribe = session.subscribe((event) => {
       output = yieldedData(event) ?? output;
       if (event.type === "agent_end" && event.isTerminal !== false) resolveTerminal();
@@ -423,47 +557,117 @@ export async function runOmpPreflight(input: RunOmpPreflightInput): Promise<Pref
     if (invocation?.name !== "issue-preflight") throw new Error("Invalid OMP preflight skill invocation");
     const skill = session.skills.find((candidate) => candidate.name === invocation.name);
     if (!skill) throw new Error("Required OMP skill issue-preflight was not discovered in the worktree");
-    const built = await buildSkillPromptMessage(skill, invocation.args, "user");
+    const built = await duringOperation(
+      Promise.resolve().then(() => buildSkillPromptMessage(skill, invocation.args, "user")),
+    );
 
-    await Promise.race([
-      session.promptCustomMessage(
-        {
-          customType: SKILL_PROMPT_MESSAGE_TYPE,
-          content: built.message,
-          display: true,
-          details: built.details,
-          attribution: "user",
-        },
-        { streamingBehavior: "followUp", queueChipText: prompt },
-      ).then(() => terminal),
-      new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error("OMP preflight timed out")), input.timeoutMs);
-      }),
-    ]);
+    await duringOperation(
+      Promise.resolve()
+        .then(() => session!.promptCustomMessage(
+          {
+            customType: SKILL_PROMPT_MESSAGE_TYPE,
+            content: built.message,
+            display: true,
+            details: built.details,
+            attribution: "user",
+          },
+          { streamingBehavior: "followUp", queueChipText: prompt },
+        ))
+        .then(() => terminal),
+    );
 
     if (output?.error) throw new Error(output.error);
     if (!("data" in (output ?? {}))) throw new Error("OMP preflight completed without structured output");
-    const result = preflightResultSchema.parse(output?.data);
+    result = preflightResultSchema.parse(output?.data);
     const expected = new Set(input.specPaths);
     if (result.specPaths.length !== expected.size || result.specPaths.some((specPath) => !expected.has(specPath))) {
       throw new Error("OMP preflight returned specification paths outside the validated set");
     }
-    return result;
   } catch (error) {
-    if (session.isStreaming) {
+    failure = error;
+  }
+
+  try {
+    unsubscribe();
+  } catch (unsubscribeError) {
+    failure = combineFailure(failure, unsubscribeError, "OMP preflight subscription cleanup failed");
+  }
+
+  const cleanupPromise = (async (): Promise<unknown | undefined> => {
+    let cleanupFailure: unknown;
+    let cleanupSession = session;
+    if (!cleanupSession) {
       try {
-        await session.abort();
-      } catch (abortError) {
-        throw new AggregateError([error, abortError], "OMP preflight failed and could not be aborted");
+        cleanupSession = await sessionPromise;
+        session = cleanupSession;
+      } catch (setupError) {
+        if (setupError !== failure && setupError !== timeoutError && setupError !== externalAbort) {
+          cleanupFailure = combineFailure(
+            cleanupFailure,
+            setupError,
+            "OMP preflight cancellation did not quiesce setup",
+          );
+        }
+        return cleanupFailure;
       }
     }
-    throw error;
-  } finally {
-    clearTimeout(timeout);
+
+    if (failure !== undefined && cleanupSession.isStreaming) {
+      try {
+        await cleanupSession.abort();
+      } catch (abortError) {
+        cleanupFailure = combineFailure(
+          cleanupFailure,
+          abortError,
+          "OMP preflight failed and could not be aborted",
+        );
+      }
+    }
     try {
-      unsubscribe();
-    } finally {
-      await session.dispose();
+      await cleanupSession.dispose();
+    } catch (disposeError) {
+      cleanupFailure = combineFailure(cleanupFailure, disposeError, "OMP preflight disposal failed");
+    }
+    return cleanupFailure;
+  })();
+  void cleanupPromise.catch(() => {});
+
+  let cleanupFailure: unknown;
+  let quiescenceError: OmpPreflightNotQuiescedError | undefined;
+  try {
+    cleanupFailure = await duringOperation(cleanupPromise);
+  } catch (cleanupInterruption) {
+    if (!operationController.signal.aborted) {
+      cleanupFailure = cleanupInterruption;
+    } else {
+      failure = combineFailure(failure, cleanupInterruption, "OMP preflight interrupted during cleanup");
+      const cleanupTimeoutMs = Math.min(input.timeoutMs, MAX_OMP_PREFLIGHT_CLEANUP_MS);
+      const freshTimeoutError = new Error(
+        `OMP preflight cleanup did not quiesce within ${cleanupTimeoutMs}ms`,
+      );
+      const { promise: freshDeadline, reject: rejectFreshDeadline } = Promise.withResolvers<never>();
+      const freshTimeout = setTimeout(() => rejectFreshDeadline(freshTimeoutError), cleanupTimeoutMs);
+      try {
+        cleanupFailure = await Promise.race([cleanupPromise, freshDeadline]);
+      } catch (cleanupError) {
+        if (cleanupError === freshTimeoutError) {
+          quiescenceError = new OmpPreflightNotQuiescedError(freshTimeoutError.message, { cause: failure });
+        } else {
+          cleanupFailure = cleanupError;
+        }
+      } finally {
+        clearTimeout(freshTimeout);
+      }
     }
   }
+
+  if (cleanupFailure !== undefined) {
+    failure = combineFailure(failure, cleanupFailure, "OMP preflight cleanup failed");
+  }
+  if (input.signal) input.signal.removeEventListener("abort", onExternalAbort);
+  clearTimeout(timeout);
+  if (quiescenceError) throw quiescenceError;
+  if (failure === undefined && externalAbort !== undefined) failure = externalAbort;
+  if (failure !== undefined) throw failure;
+  return result!;
 }

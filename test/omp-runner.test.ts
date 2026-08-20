@@ -123,10 +123,12 @@ function agentEnd(isTerminal: boolean): AgentSessionEvent {
 type FakeSessionControl = {
   session: OmpImplementationSession;
   promptStarted: Promise<void>;
+  disposeFinished: Promise<void>;
   followUps: string[];
   emit(event: AgentSessionEvent): void;
   readonly promptText: string;
   readonly disposed: boolean;
+  readonly disposeCalls: number;
   readonly abortCalls: number;
 };
 
@@ -135,15 +137,19 @@ type FakeSessionOptions = {
   sessionFile?: string;
   onPrompt?: (control: FakeSessionControl) => void | Promise<void>;
   onAbort?: (control: FakeSessionControl) => void | Promise<void>;
+  onDispose?: (control: FakeSessionControl) => void | Promise<void>;
+  disposeBeforeHook?: boolean;
 };
 
 function fakeSession(root: string, options: FakeSessionOptions = {}): FakeSessionControl {
   const listeners = new Set<(event: AgentSessionEvent) => void>();
   const promptStarted = deferred<void>();
+  const disposeFinished = deferred<void>();
   const followUps: string[] = [];
   let promptText = "";
   let disposed = false;
   let streaming = true;
+  let disposeCalls = 0;
   let abortCalls = 0;
   const sessionFile = options.sessionFile ?? path.join(root, `session-${++sessionNumber}.jsonl`);
   const sessionId = options.sessionId ?? `omp-session-${sessionNumber}`;
@@ -176,14 +182,19 @@ function fakeSession(root: string, options: FakeSessionOptions = {}): FakeSessio
       await options.onAbort?.(control);
     },
     async dispose() {
-      streaming = false;
+      if (options.disposeBeforeHook !== false) streaming = false;
       disposed = true;
+      disposeCalls += 1;
+      await options.onDispose?.(control);
+      streaming = false;
+      disposeFinished.resolve();
     },
   } as OmpImplementationSession;
 
   control = {
     session,
     promptStarted: promptStarted.promise,
+    disposeFinished: disposeFinished.promise,
     followUps,
     emit(event) {
       if (event.type === "agent_end" && event.isTerminal !== false) streaming = false;
@@ -191,6 +202,7 @@ function fakeSession(root: string, options: FakeSessionOptions = {}): FakeSessio
     },
     get promptText() { return promptText; },
     get disposed() { return disposed; },
+    get disposeCalls() { return disposeCalls; },
     get abortCalls() { return abortCalls; },
   };
   return control;
@@ -202,6 +214,7 @@ function options(
   overrides: Partial<RunOmpImplementationOptions> = {},
 ): RunOmpImplementationOptions {
   return {
+    verificationCommands: ["bun test"],
     sessionDir: path.join(root, "sessions"),
     timeoutMs: 1_000,
     createSession: async () => control.session,
@@ -244,10 +257,12 @@ test("nonterminal agent_end does not finish the run, while terminal agent_end di
   assert.equal(control.disposed, true);
 });
 
-test("persists session identity before prompting and explicitly invokes implement-issue", async () => {
+test("persists identity and passes canonical verification when webhook description is absent", async () => {
   const { OMP_IMPLEMENTATION_SKILL_COMMAND, runOmpImplementation } = await runnerModule();
   const root = worktree();
   const order: string[] = [];
+  const webhook = payload();
+  delete webhook.agentSession?.issue?.description;
   const control = fakeSession(root, {
     sessionId: "omp-created-id",
     sessionFile: path.join(root, "sessions/persisted.jsonl"),
@@ -262,8 +277,8 @@ test("persists session identity before prompting and explicitly invokes implemen
     return control.session;
   };
 
-  await runOmpImplementation(payload(), root, {
-    ...options(root, control),
+  await runOmpImplementation(webhook, root, {
+    ...options(root, control, { verificationCommands: ["bun test", "bun run build"] }),
     createSession,
     onSessionCreated(identity) {
       order.push("persist");
@@ -276,6 +291,9 @@ test("persists session identity before prompting and explicitly invokes implemen
 
   assert.deepEqual(order, ["create", "persist", "prompt"]);
   assert.equal(control.promptText.startsWith(`${OMP_IMPLEMENTATION_SKILL_COMMAND} `), true);
+  const promptInput = JSON.parse(control.promptText.slice(OMP_IMPLEMENTATION_SKILL_COMMAND.length + 1));
+  assert.deepEqual(promptInput.verificationCommands, ["bun test", "bun run build"]);
+  assert.equal("description" in promptInput.issue, false);
 });
 
 test("disposes without prompting when session identity persistence fails", async () => {
@@ -441,6 +459,33 @@ test("disposes an active session even when native cancellation rejects", async (
   assert.equal((await pending).outcome, "FAILED");
 });
 
+test("external abort cancels the implementation turn and disposes before returning", async () => {
+  const { runOmpImplementation } = await runnerModule();
+  const root = worktree();
+  const prompt = deferred<void>();
+  const controller = new AbortController();
+  const control = fakeSession(root, {
+    onPrompt: () => prompt.promise,
+    onAbort() {
+      prompt.reject(new Error("prompt cancelled"));
+    },
+  });
+  const running = runOmpImplementation(
+    payload(),
+    root,
+    options(root, control, { signal: controller.signal }),
+  );
+  await control.promptStarted;
+
+  controller.abort(new Error("stop requested"));
+  const result = await running;
+
+  assert.equal(result.outcome, "FAILED");
+  assert.match(result.error ?? "", /stop requested/);
+  assert.equal(control.abortCalls, 1);
+  assert.equal(control.disposed, true);
+});
+
 test("times out, aborts, returns FAILED, and disposes without provider calls", async () => {
   const { runOmpImplementation } = await runnerModule();
   const root = worktree();
@@ -452,6 +497,195 @@ test("times out, aborts, returns FAILED, and disposes without provider calls", a
   assert.match(result.error ?? "", /timed out/i);
   assert.equal(control.abortCalls, 1);
   assert.equal(control.disposed, true);
+});
+
+test("starts the implementation deadline before persistent-session lookup", async () => {
+  const { runOmpImplementation } = await runnerModule();
+  const root = worktree();
+  const control = fakeSession(root);
+  let createCalls = 0;
+
+  const result = await runOmpImplementation(payload(), root, {
+    ...options(root, control),
+    timeoutMs: 5,
+    sessionId: "delayed-session",
+    listSessions: () => new Promise(() => {}),
+    createSession: async () => {
+      createCalls += 1;
+      return control.session;
+    },
+  });
+
+  assert.equal(result.outcome, "FAILED");
+  assert.match(result.error ?? "", /timed out/i);
+  assert.equal(createCalls, 0);
+});
+
+test("reports internal timeout when late session cleanup misses its bound and keeps ownership", async () => {
+  const { OmpNotQuiescedError, runOmpImplementation } = await runnerModule();
+  const root = worktree();
+  const control = fakeSession(root);
+  const created = deferred<OmpImplementationSession>();
+  const issue = payload("late-implementation-session");
+  const running = runOmpImplementation(issue, root, {
+    ...options(root, control),
+    timeoutMs: 5,
+    createSession: () => created.promise,
+  });
+
+  await assert.rejects(running, OmpNotQuiescedError);
+
+  const duplicate = await runOmpImplementation(issue, root, options(root, fakeSession(root)));
+  assert.equal(duplicate.outcome, "FAILED");
+  assert.match(duplicate.error ?? "", /already active/i);
+
+  created.resolve(control.session);
+  await control.disposeFinished;
+  await Promise.resolve();
+  assert.equal(control.promptText, "");
+  assert.equal(control.disposeCalls, 1);
+
+  const recoveredControl = fakeSession(root, {
+    onPrompt(active) {
+      active.emit(yieldEvent(implemented()));
+      active.emit(agentEnd(true));
+    },
+  });
+  const recovered = await runOmpImplementation(issue, root, options(root, recoveredControl));
+  assert.equal(recovered.outcome, "IMPLEMENTED");
+});
+
+test("external abort reports an unresolved late session and retains asynchronous disposal", async () => {
+  const { OmpNotQuiescedError, runOmpImplementation } = await runnerModule();
+  const root = worktree();
+  const control = fakeSession(root);
+  const created = deferred<OmpImplementationSession>();
+  const factoryStarted = deferred<void>();
+  const controller = new AbortController();
+  const running = runOmpImplementation(payload(), root, {
+    ...options(root, control),
+    timeoutMs: 5,
+    signal: controller.signal,
+    createSession() {
+      factoryStarted.resolve();
+      return created.promise;
+    },
+  });
+  await factoryStarted.promise;
+
+  controller.abort(new Error("stop during setup"));
+  await assert.rejects(running, OmpNotQuiescedError);
+  assert.equal(control.disposeCalls, 0);
+
+  created.resolve(control.session);
+  await control.disposeFinished;
+  assert.equal(control.disposeCalls, 1);
+  assert.equal(control.promptText, "");
+});
+
+test("times out a delayed session identity callback before prompting", async () => {
+  const { runOmpImplementation } = await runnerModule();
+  const root = worktree();
+  const control = fakeSession(root);
+
+  const result = await runOmpImplementation(payload(), root, {
+    ...options(root, control),
+    timeoutMs: 5,
+    onSessionCreated: () => new Promise(() => {}),
+  });
+
+  assert.equal(result.outcome, "FAILED");
+  assert.match(result.error ?? "", /timed out/i);
+  assert.equal(control.promptText, "");
+  assert.equal(control.abortCalls, 1);
+  assert.equal(control.disposed, true);
+});
+
+test("ordinary timeout reports OmpNotQuiesced when bounded abort cleanup hangs", async () => {
+  const { OmpNotQuiescedError, runOmpImplementation } = await runnerModule();
+  const root = worktree();
+  const control = fakeSession(root, {
+    onPrompt: () => new Promise(() => {}),
+    onAbort: () => new Promise(() => {}),
+  });
+
+  await assert.rejects(
+    runOmpImplementation(payload(), root, options(root, control, { timeoutMs: 5 })),
+    OmpNotQuiescedError,
+  );
+  assert.equal(control.abortCalls, 1);
+  assert.equal(control.disposed, true);
+});
+
+test("ordinary timeout reports OmpNotQuiesced when bounded progress flush hangs", async () => {
+  const { OmpNotQuiescedError, runOmpImplementation } = await runnerModule();
+  const root = worktree();
+  const control = fakeSession(root, {
+    onPrompt: () => new Promise(() => {}),
+  });
+  const reporter = {
+    thought() {},
+    action() {},
+    toolStarted() {},
+    toolEnded() {},
+    clearToolRuns() {},
+    stopHeartbeat() {},
+    startHeartbeat() {},
+    flush: () => new Promise<void>(() => {}),
+  } as unknown as NonNullable<RunOmpImplementationOptions["reporter"]>;
+
+  await assert.rejects(
+    runOmpImplementation(payload(), root, {
+      ...options(root, control),
+      timeoutMs: 5,
+      reporter,
+    }),
+    OmpNotQuiescedError,
+  );
+  assert.equal(control.disposed, true);
+});
+
+test("ordinary timeout retains ownership while bounded disposal hangs", async () => {
+  const { OmpNotQuiescedError, abortOmpSession, runOmpImplementation } = await runnerModule();
+  const root = worktree();
+  const dispose = deferred<void>();
+  const issue = payload("hung-implementation-dispose");
+  const control = fakeSession(root, {
+    disposeBeforeHook: false,
+    onPrompt: () => new Promise(() => {}),
+    onDispose: () => dispose.promise,
+  });
+
+  await assert.rejects(
+    runOmpImplementation(issue, root, options(root, control, { timeoutMs: 5 })),
+    OmpNotQuiescedError,
+  );
+  assert.equal(control.disposed, true);
+  assert.equal(control.disposeCalls, 1);
+
+  await assert.rejects(
+    abortOmpSession(issue.agentSession?.id ?? ""),
+    OmpNotQuiescedError,
+  );
+  assert.equal(control.abortCalls, 2);
+
+  const duplicate = await runOmpImplementation(issue, root, options(root, fakeSession(root)));
+  assert.equal(duplicate.outcome, "FAILED");
+  assert.match(duplicate.error ?? "", /already active/i);
+
+  dispose.resolve();
+  await control.disposeFinished;
+  await Promise.resolve();
+
+  const recoveredControl = fakeSession(root, {
+    onPrompt(active) {
+      active.emit(yieldEvent(implemented()));
+      active.emit(agentEnd(true));
+    },
+  });
+  const recovered = await runOmpImplementation(issue, root, options(root, recoveredControl));
+
+  assert.equal(recovered.outcome, "IMPLEMENTED");
 });
 
 test("returns a valid WAITING_FOR_AGENT result unchanged and disposes", async () => {

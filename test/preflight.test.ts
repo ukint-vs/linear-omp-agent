@@ -2,23 +2,27 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, test } from "bun:test";
+import { afterEach, test, vi } from "bun:test";
 import { AgentRegistry, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent";
 import type { IssueExecutionContext } from "../src/linear/api.js";
 import {
   AgentTaskValidationError,
   OMP_PREFLIGHT_SKILL_COMMAND,
   OMP_PREFLIGHT_TOOL_NAMES,
+  OmpPreflightNotQuiescedError,
   PREFLIGHT_CLASSIFICATION_PRECEDENCE,
+  SpecificationPathError,
   buildOmpPreflightPrompt,
   buildOmpPreflightSdkOptions,
   evaluateCheapIssueGates,
   extractSpecificationPaths,
+  extractVerificationCommands,
   parseAgentTaskMarkdown,
   preflightResultSchema,
   runOmpPreflight,
   selectPreflightClassification,
   validateSpecificationPaths,
+  type OmpPreflightSession,
   type OmpPreflightSessionFactory,
   type PreflightClassification,
   type PreflightResult,
@@ -27,6 +31,7 @@ import {
 const directories: string[] = [];
 
 afterEach(() => {
+  vi.useRealTimers();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -141,6 +146,30 @@ test("parses every nonempty Agent Task section and ignores paths outside Specifi
   assert.deepEqual(extractSpecificationPaths(parsed.specification), ["docs/specs/preflight.md"]);
 });
 
+test("extracts fenced, inline, and list verification commands in exact Markdown order", () => {
+  const verification = [
+    "Run `bun test test/unit.test.ts` and then `bun run typecheck`.",
+    "- `bun run smoke:webhook -- --signed`",
+    "2. bun run smoke:linear",
+    "```bash",
+    "bun run build",
+    "# This comment is not a command.",
+    "bun test test/integration.test.ts",
+    "```",
+    "* `bun test test/unit.test.ts`",
+  ].join("\n");
+
+  assert.deepEqual(extractVerificationCommands(verification), [
+    "bun test test/unit.test.ts",
+    "bun run typecheck",
+    "bun run smoke:webhook -- --signed",
+    "bun run smoke:linear",
+    "bun run build",
+    "bun test test/integration.test.ts",
+    "bun test test/unit.test.ts",
+  ]);
+});
+
 test("rejects missing and empty required Agent Task sections", () => {
   assert.throws(
     () => parseAgentTaskMarkdown(agentTask().replace(/\n## Acceptance criteria\n- Ready issues pass\.\n/, "\n")),
@@ -178,22 +207,97 @@ test("ignores fake required headings inside a four-backtick fence", () => {
   );
 });
 
-test("validates existing repository-relative Specification paths", async () => {
+test("validates complete bare Specification paths with Markdown list prefixes", async () => {
   const worktree = createWorktree();
-  assert.deepEqual(
-    await validateSpecificationPaths(worktree, "[Spec](docs/specs/preflight.md#behavior)"),
-    ["docs/specs/preflight.md"],
-  );
+  const specification = [
+    "docs/specs/preflight.md",
+    "- ./docs/specs/preflight.md#dash",
+    "+ docs/specs/preflight.md#plus",
+    "* docs/specs/preflight.md#star",
+    "1. docs/specs/preflight.md#numbered",
+  ].join("\n");
+
+  assert.deepEqual(extractSpecificationPaths(specification), [
+    "docs/specs/preflight.md",
+    "./docs/specs/preflight.md#dash",
+    "docs/specs/preflight.md#plus",
+    "docs/specs/preflight.md#star",
+    "docs/specs/preflight.md#numbered",
+  ]);
+  assert.deepEqual(await validateSpecificationPaths(worktree, specification), ["docs/specs/preflight.md"]);
 });
 
-test("rejects absolute, traversal, and missing Specification paths", async () => {
+test("rejects absolute, traversal, and missing Specification paths with typed errors", async () => {
   const worktree = createWorktree();
-  await assert.rejects(validateSpecificationPaths(worktree, "`/docs/specs/preflight.md`"), /absolute paths are not allowed/);
-  await assert.rejects(validateSpecificationPaths(worktree, "`docs/../outside.md`"), /path traversal is not allowed/);
-  await assert.rejects(validateSpecificationPaths(worktree, "[Spec](../docs/spec.md)"), /path traversal is not allowed/);
-  await assert.rejects(validateSpecificationPaths(worktree, "`../docs/spec.md`"), /path traversal is not allowed/);
-  await assert.rejects(validateSpecificationPaths(worktree, "`..\\docs\\spec.md`"), /path traversal is not allowed/);
-  await assert.rejects(validateSpecificationPaths(worktree, "`docs/specs/missing.md`"), /file does not exist/);
+  const invalid: Array<[string, string]> = [
+    ["/docs/specs/preflight.md", "absolute paths are not allowed"],
+    ["- docs/../outside.md", "path traversal is not allowed"],
+    ["[Spec](../docs/spec.md)", "path traversal is not allowed"],
+    ["`../docs/spec.md`", "path traversal is not allowed"],
+    ["* ..\\docs\\spec.md", "path traversal is not allowed"],
+    ["1. docs/specs/missing.md", "file does not exist"],
+  ];
+
+  for (const [markdown, message] of invalid) {
+    await assert.rejects(
+      validateSpecificationPaths(worktree, markdown),
+      (error) => error instanceof SpecificationPathError && error.message.includes(message),
+    );
+  }
+});
+
+test("rejects local absolute URI schemes in links, code spans, and bare paths", async () => {
+  const worktree = createWorktree();
+  const invalid: Array<[string, string]> = [
+    ["[File](file:///tmp/docs/spec.md)", "file:///tmp/docs/spec.md"],
+    ["`vscode://file/tmp/docs/spec.md`", "vscode://file/tmp/docs/spec.md"],
+    ["file:///tmp/docs/spec.md", "file:///tmp/docs/spec.md"],
+    ["[Encoded](<file%3A%2F%2F%2Ftmp%2Fdocs%2Fspec.md>)", "file%3A%2F%2F%2Ftmp%2Fdocs%2Fspec.md"],
+  ];
+
+  for (const [markdown, specPath] of invalid) {
+    assert.deepEqual(extractSpecificationPaths(markdown), [specPath]);
+    await assert.rejects(
+      validateSpecificationPaths(worktree, markdown),
+      (error) =>
+        error instanceof SpecificationPathError
+        && error.specPath === specPath
+        && /absolute URI schemes are not allowed/.test(error.message),
+    );
+  }
+});
+
+test("ignores only remote HTTP documentation URLs", () => {
+  const remote = [
+    "[HTTPS](https://docs.example/spec.md#section)",
+    "`http://docs.example/spec.md?raw=1`",
+    "https://docs.example/spec.md",
+  ].join("\n");
+
+  assert.deepEqual(extractSpecificationPaths(remote), []);
+  assert.deepEqual(extractSpecificationPaths("[Other](ssh://docs.example/spec.md)"), ["ssh://docs.example/spec.md"]);
+});
+
+test("rejects complete whitespace-containing path atoms instead of accepting valid suffixes", async () => {
+  const worktree = createWorktree();
+  const invalid: Array<[string, string]> = [
+    ["`/tmp/private docs/specs/preflight.md`", "/tmp/private docs/specs/preflight.md"],
+    ["[Spec](/tmp/private docs/specs/preflight.md)", "/tmp/private docs/specs/preflight.md"],
+    ["`docs/specs/private docs/specs/preflight.md`", "docs/specs/private docs/specs/preflight.md"],
+    ["- /tmp/private docs/specs/preflight.md", "/tmp/private docs/specs/preflight.md"],
+    ["Canonical docs/specs/preflight.md", "Canonical docs/specs/preflight.md"],
+  ];
+
+  for (const [markdown, atom] of invalid) {
+    assert.deepEqual(extractSpecificationPaths(markdown), [atom]);
+    await assert.rejects(
+      validateSpecificationPaths(worktree, markdown),
+      (error) =>
+        error instanceof SpecificationPathError
+        && error.specPath === atom
+        && /whitespace is not allowed/.test(error.message),
+    );
+  }
 });
 
 test("rejects Specification symlinks that resolve outside the worktree", async () => {
@@ -205,8 +309,10 @@ test("rejects Specification symlinks that resolve outside the worktree", async (
   symlinkSync(outsideFile, path.join(worktree, "docs/specs/outside.md"));
 
   await assert.rejects(
-    validateSpecificationPaths(worktree, "`docs/specs/outside.md`"),
-    /path resolves outside the worktree/,
+    validateSpecificationPaths(worktree, "- docs/specs/outside.md"),
+    (error) =>
+      error instanceof SpecificationPathError
+      && /path resolves outside the worktree/.test(error.message),
   );
 });
 
@@ -353,8 +459,15 @@ test("disposes the ephemeral OMP session after failure and timeout", async () =>
   }), /provider failed/);
   assert.equal(failedDisposed, true);
 
+  vi.useFakeTimers();
   let aborted = false;
   let timedOutDisposed = false;
+  const promptStarted = Promise.withResolvers<void>();
+  const pendingPrompt = Promise.withResolvers<void>();
+  const pendingAbort = Promise.withResolvers<void>();
+  const pendingDispose = Promise.withResolvers<void>();
+  const timeoutAbortStarted = Promise.withResolvers<void>();
+  const timeoutDisposeStarted = Promise.withResolvers<void>();
   const timeoutFactory: OmpPreflightSessionFactory = async () => ({
     skills: [{
       name: "issue-preflight",
@@ -363,19 +476,256 @@ test("disposes the ephemeral OMP session after failure and timeout", async () =>
     }],
     isStreaming: true,
     subscribe: () => () => {},
-    promptCustomMessage: () => new Promise<void>(() => {}),
-    abort: async () => { aborted = true; },
-    dispose: async () => { timedOutDisposed = true; },
+    promptCustomMessage: () => {
+      promptStarted.resolve();
+      return pendingPrompt.promise;
+    },
+    abort: () => {
+      aborted = true;
+      timeoutAbortStarted.resolve();
+      return pendingAbort.promise;
+    },
+    dispose: () => {
+      timedOutDisposed = true;
+      timeoutDisposeStarted.resolve();
+      return pendingDispose.promise;
+    },
   } as never);
 
-  await assert.rejects(runOmpPreflight({
+  const timedPreflight = runOmpPreflight({
     issue: issue(),
     worktreePath: worktree,
     specPaths: [],
     sessionDir: path.join(worktree, "sessions"),
     timeoutMs: 5,
     createSession: timeoutFactory,
-  }), /timed out/);
+  });
+  const timedRejection = assert.rejects(timedPreflight, /timed out/);
+  await promptStarted.promise;
+  vi.advanceTimersByTime(5);
+  await timeoutAbortStarted.promise;
+  pendingAbort.resolve();
+  await timeoutDisposeStarted.promise;
+  pendingDispose.resolve();
+  await timedRejection;
   assert.equal(aborted, true);
   assert.equal(timedOutDisposed, true);
+});
+
+test("reports non-quiescence when timed-out session creation exceeds the fresh cleanup bound", async () => {
+  const worktree = createWorktree();
+  const factoryStarted = Promise.withResolvers<void>();
+  const factoryResult = Promise.withResolvers<OmpPreflightSession>();
+  const lateDisposed = Promise.withResolvers<void>();
+  let factorySignal: AbortSignal | undefined;
+  const createSession: OmpPreflightSessionFactory = ({ signal }) => {
+    factorySignal = signal;
+    factoryStarted.resolve();
+    return factoryResult.promise;
+  };
+
+  const preflight = runOmpPreflight({
+    issue: issue(),
+    worktreePath: worktree,
+    specPaths: [],
+    sessionDir: path.join(worktree, "sessions"),
+    timeoutMs: 5,
+    createSession,
+  });
+  const rejection = assert.rejects(
+    preflight,
+    (error) =>
+      error instanceof OmpPreflightNotQuiescedError
+      && error.cause instanceof Error
+      && /timed out/.test(error.cause.message),
+  );
+  await factoryStarted.promise;
+  await rejection;
+  assert.equal(factorySignal?.aborted, true);
+
+  factoryResult.resolve({
+    skills: [],
+    isStreaming: false,
+    subscribe: () => () => {},
+    promptCustomMessage: async () => {},
+    abort: async () => {},
+    dispose: async () => { lateDisposed.resolve(); },
+  } as never);
+  await lateDisposed.promise;
+});
+
+test("reports non-quiescence when disposal exceeds the fresh cleanup bound", async () => {
+  const worktree = createWorktree();
+  installPreflightSkill(worktree);
+  const expected = result("READY");
+  const disposeStarted = Promise.withResolvers<void>();
+  const pendingDispose = Promise.withResolvers<void>();
+  const createSession: OmpPreflightSessionFactory = async () => {
+    const listeners: Array<(event: AgentSessionEvent) => void> = [];
+    return {
+      skills: [{
+        name: "issue-preflight",
+        filePath: path.join(worktree, ".agents/skills/issue-preflight/SKILL.md"),
+        baseDir: path.join(worktree, ".agents/skills/issue-preflight"),
+      }],
+      isStreaming: false,
+      subscribe(listener: (event: AgentSessionEvent) => void) {
+        listeners.push(listener);
+        return () => {};
+      },
+      async promptCustomMessage() {
+        for (const listener of listeners) {
+          listener({ type: "tool_execution_end", toolCallId: "yield-1", toolName: "yield", result: { details: { status: "success", data: expected } } });
+          listener({ type: "agent_end", messages: [], isTerminal: true });
+        }
+      },
+      abort: async () => {},
+      dispose: () => {
+        disposeStarted.resolve();
+        return pendingDispose.promise;
+      },
+    } as never;
+  };
+
+  const preflight = runOmpPreflight({
+    issue: issue(),
+    worktreePath: worktree,
+    specPaths: [],
+    sessionDir: path.join(worktree, "sessions"),
+    timeoutMs: 10,
+    createSession,
+  });
+  const rejection = assert.rejects(
+    preflight,
+    (error) =>
+      error instanceof OmpPreflightNotQuiescedError
+      && error.cause instanceof Error
+      && /timed out/.test(error.cause.message),
+  );
+  await disposeStarted.promise;
+  await rejection;
+  pendingDispose.resolve();
+});
+
+test("external cancellation waits for preflight abort and disposal to quiesce", async () => {
+  const worktree = createWorktree();
+  installPreflightSkill(worktree);
+  const controller = new AbortController();
+  let factorySignal: AbortSignal | undefined;
+  const promptStarted = Promise.withResolvers<void>();
+  const pendingPrompt = Promise.withResolvers<void>();
+  const abortStarted = Promise.withResolvers<void>();
+  const disposeStarted = Promise.withResolvers<void>();
+  const abortRelease = Promise.withResolvers<void>();
+  const disposeRelease = Promise.withResolvers<void>();
+  const createSession: OmpPreflightSessionFactory = async ({ signal }) => {
+    factorySignal = signal;
+    return {
+      skills: [{
+        name: "issue-preflight",
+        filePath: path.join(worktree, ".agents/skills/issue-preflight/SKILL.md"),
+        baseDir: path.join(worktree, ".agents/skills/issue-preflight"),
+      }],
+      isStreaming: true,
+      subscribe: () => () => {},
+      promptCustomMessage: () => {
+        promptStarted.resolve();
+        return pendingPrompt.promise;
+      },
+      abort: () => {
+        abortStarted.resolve();
+        return abortRelease.promise;
+      },
+      dispose: () => {
+        disposeStarted.resolve();
+        return disposeRelease.promise;
+      },
+    } as never;
+  };
+
+  const preflight = runOmpPreflight({
+    issue: issue(),
+    worktreePath: worktree,
+    specPaths: [],
+    sessionDir: path.join(worktree, "sessions"),
+    timeoutMs: 1_000,
+    signal: controller.signal,
+    createSession,
+  });
+  let settled = false;
+  void preflight.then(
+    () => { settled = true; },
+    () => { settled = true; },
+  );
+  const rejection = assert.rejects(preflight, /stop requested/);
+
+  await promptStarted.promise;
+  controller.abort(new Error("stop requested"));
+  await abortStarted.promise;
+  assert.equal(settled, false);
+  abortRelease.resolve();
+  await disposeStarted.promise;
+  assert.equal(settled, false);
+  disposeRelease.resolve();
+  await rejection;
+  assert.equal(factorySignal?.aborted, true);
+  assert.equal(settled, true);
+});
+
+test("external cancellation reports non-quiescence when abort exceeds the fresh cleanup bound", async () => {
+  const worktree = createWorktree();
+  installPreflightSkill(worktree);
+  const controller = new AbortController();
+  const promptStarted = Promise.withResolvers<void>();
+  const pendingPrompt = Promise.withResolvers<void>();
+  const abortStarted = Promise.withResolvers<void>();
+  const abortRelease = Promise.withResolvers<void>();
+  const disposeStarted = Promise.withResolvers<void>();
+  const disposeRelease = Promise.withResolvers<void>();
+  const createSession: OmpPreflightSessionFactory = async () => ({
+    skills: [{
+      name: "issue-preflight",
+      filePath: path.join(worktree, ".agents/skills/issue-preflight/SKILL.md"),
+      baseDir: path.join(worktree, ".agents/skills/issue-preflight"),
+    }],
+    isStreaming: true,
+    subscribe: () => () => {},
+    promptCustomMessage: () => {
+      promptStarted.resolve();
+      return pendingPrompt.promise;
+    },
+    abort: () => {
+      abortStarted.resolve();
+      return abortRelease.promise;
+    },
+    dispose: () => {
+      disposeStarted.resolve();
+      return disposeRelease.promise;
+    },
+  } as never);
+
+  const preflight = runOmpPreflight({
+    issue: issue(),
+    worktreePath: worktree,
+    specPaths: [],
+    sessionDir: path.join(worktree, "sessions"),
+    timeoutMs: 10,
+    signal: controller.signal,
+    createSession,
+  });
+  const rejection = assert.rejects(
+    preflight,
+    (error) =>
+      error instanceof OmpPreflightNotQuiescedError
+      && error.cause instanceof Error
+      && /stop requested/.test(error.cause.message),
+  );
+
+  await promptStarted.promise;
+  controller.abort(new Error("stop requested"));
+  await abortStarted.promise;
+  await rejection;
+  abortRelease.resolve();
+  await disposeStarted.promise;
+  disposeRelease.resolve();
 });

@@ -24,10 +24,30 @@ V1 supports one Linear installation, one configured Git repository, the `origin`
 
 The bridge does not create or synchronize GitHub Issues. It does not merge pull requests, push `main`, bypass branch protection, or run deployment actions.
 
+### V1 acceptance matrix
+
+Before enabling autonomous execution, exercise the durable path with the following cases. A smoke command or webhook failure must stop the enclosing command block.
+
+| Case | Required result |
+| --- | --- |
+| Normal `READY` issue | One `queued` row reaches `preflight`; preflight records the current base and creates one locked worktree, the exact Linear `Ready → In Progress` transition succeeds, and only then does SQLite transition `preflight → running`. One draft PR is created, fresh verification passes, and completion requires a ready PR, Linear Done, and a GitHub-confirmed merge. |
+| Duplicate Agent Session webhook | Deliver the same webhook twice. Keep one SQLite row keyed by issue, one worktree, and one OMP turn; the second delivery is idempotent and does not claim or execute again. |
+| `BLOCKED` | An unresolved Linear or environment prerequisite leaves the run `blocked`, stores compact JSON evidence, leaves the issue workflow status unchanged, and removes only a still-clean preflight worktree. |
+| `STALE` | Code already landed or the issue assumptions no longer match current `main`; leave the run `blocked` with evidence and do not execute implementation. |
+| `UNDERSPECIFIED` | A required implementation, acceptance, or verification decision is missing; leave the run `blocked` with an elicitation and no implementation turn. |
+| `SPEC_CONFLICT` | Issue, specification, or ADR sources contradict one another; leave the run `blocked` with path/line evidence and do not mutate the canonical documents. |
+| Service restart during `running` | Reconcile the interrupted run to `waiting_for_agent`, retain and validate its worktree and OMP session, and require explicit continuation without starting a duplicate turn. |
+| Failed fresh PR verification | Keep the PR draft, transition to `waiting_for_agent`, store/post verification evidence, and never mark the PR ready or the run complete. |
+| Failed implementation Verification | In a separate run from fresh PR verification, make an implementation `Verification` command exit nonzero (for example, exit `23`). Confirm the failure and exit code are recorded and that the stored branch is not pushed, no PR is created, `gh pr ready` is never called, and neither Linear Done nor completion is claimed. |
+| Closed, unmerged PR | Keep the issue In Progress, transition to `waiting_for_agent`, and retain the worktree for explicit recovery. |
+| Dirty cancellation or cleanup | Leave the dirty worktree in place, record manual-recovery evidence, and never force-remove, hard-reset, overwrite the branch, or force-push. |
+
+The four named non-`READY` classifications are exhaustive for V1: `BLOCKED`, `STALE`, `UNDERSPECIFIED`, and `SPEC_CONFLICT`.
+
 ## Requirements
 
 - Bun `>=1.3.14` available at `/opt/bun/bin/bun`
-- npm, Git, and GitHub CLI (`gh`)
+- npm, Git, GitHub CLI (`gh`), and `jq` for branch-protection verification
 - a dedicated Unix user and group named `linear-omp-agent`
 - one target repository and a fine-grained GitHub credential scoped only to it
 - a public HTTPS URL that forwards Linear requests to `127.0.0.1:8787`
@@ -81,15 +101,67 @@ Use a fine-grained credential limited to the configured repository. Grant exactl
 
 Do not grant Issues, Actions, Deployments, Administration, organization, or account permissions.
 
-Protect `main` with a repository ruleset or branch protection rule that:
+Create an active repository ruleset named `linear-omp-main-protection` targeting `refs/heads/main`. Configure it as follows:
 
-- requires a pull request
-- requires at least one human approval
-- rejects force pushes
-- does not allow the `linear-omp-agent` identity to bypass the rule
-- does not give the service identity merge authority
+- enable `Restrict updates`; allow updates or bypass only for an explicitly named human release/admin team
+- keep `linear-omp-agent` out of both the allowed update actors and the ruleset bypass actors
+- require a pull request and at least one human approval
+- reject force pushes
 
-The service credential must be able to fetch `main`, push feature branches, create a draft pull request, inspect it, and mark it ready. A human with separate authority performs the merge.
+With `Restrict updates` active and the service identity absent from the allowed/bypass lists, its `Contents: Read and write` token can push feature branches but cannot update `main`. A human with separate authority performs the merge.
+
+Verify the active ruleset as the service identity after its GitHub CLI credentials are configured:
+
+```bash
+sudo -u linear-omp-agent -H env \
+  PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin \
+  sh <<'RULESET_CHECK'
+set -eu
+SERVICE_ID="$(gh api user --jq '.id')"
+gh api repos/OWNER/REPOSITORY/rulesets |
+  jq -e --arg service_id "$SERVICE_ID" '
+    def configured_actor_ids:
+      [
+        .bypass_actors[]?.actor_id,
+        .allowed_actors[]?.actor_id,
+        .allowed_actors[]?.id,
+        .rules[]?.parameters?.allowed_actors[]?.actor_id,
+        .rules[]?.parameters?.allowed_actors[]?.id,
+        .rules[]?.parameters?.update_allowances[]?.actor_id,
+        .rules[]?.parameters?.update_allowances[]?.id
+      ]
+      | map(select(. != null) | tostring);
+    [.[] | select(.name == "linear-omp-main-protection")] |
+    if length != 1 then error("missing or duplicate main ruleset") else .[0] end |
+    . as $r |
+    if ($r.enforcement != "active"
+        or (($r.conditions.ref_name.include // []) | index("refs/heads/main")) == null
+        or (any($r.rules[]?; .type == "update") | not)
+        or (any($r.rules[]?; .type == "pull_request") | not)
+        or (any($r.rules[]?;
+              .type == "pull_request"
+              and ((.parameters.required_approving_review_count // 0) >= 1)
+            ) | not)
+        or (any($r.rules[]?; .type == "non_fast_forward") | not)
+        or (($r | configured_actor_ids | index($service_id)) != null)
+        or ($r.current_user_can_bypass != "never"))
+    then error("main ruleset is missing active Restrict updates, required approval, non-fast-forward, service-identity exclusion, or service-bypass authority")
+    else {
+      name: $r.name,
+      enforcement: $r.enforcement,
+      current_user_can_bypass: $r.current_user_can_bypass,
+      restrict_updates_on_main: any($r.rules[]?; .type == "update"),
+      required_approvals: ([$r.rules[]? | select(.type == "pull_request") | (.parameters.required_approving_review_count // 0)][0]),
+      non_fast_forward: any($r.rules[]?; .type == "non_fast_forward"),
+      configured_actor_ids: ($r | configured_actor_ids),
+      service_identity_id: $service_id
+    }
+    end'
+RULESET_CHECK
+```
+
+The heredoc runs both the ruleset query and its `jq` verification as `linear-omp-agent`. `SERVICE_ID` is fetched inside that service shell and passed to `jq` with `--arg`; an operator-account identity must not be substituted. The command fails unless the active ruleset includes `refs/heads/main`, its `update` rule (the `Restrict updates` rule), a `pull_request` rule with `required_approving_review_count >= 1`, and `non_fast_forward`, unless the service identity is absent from every exposed allowed or bypass actor list, and unless the response reports `current_user_can_bypass == "never"`. Requiring `never` prevents team, role, or administrator authority from granting an indirect service bypass.
+
 
 ## Service identity and filesystem boundary
 
@@ -149,6 +221,7 @@ STATE_STORE_PATH=/var/lib/linear-omp-agent/oauth/oauth-states.json
 Build and check the root-owned release from `/opt/linear-omp-agent`:
 
 ```bash
+set -e
 /opt/bun/bin/bun --version
 cd /opt/linear-omp-agent
 sudo env PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin npm install
@@ -162,7 +235,7 @@ After the service, HTTPS route, and Linear OAuth installation are ready, run bot
 ```bash
 sudo -u linear-omp-agent -H env \
   PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin \
-  sh -c 'set -a; . /etc/linear-omp-agent/linear-omp-agent.env; set +a; cd /opt/linear-omp-agent; npm run smoke:webhook; npm run smoke:linear'
+  sh -c 'set -e; set -a; . /etc/linear-omp-agent/linear-omp-agent.env; set +a; cd /opt/linear-omp-agent && npm run smoke:webhook && npm run smoke:linear'
 ```
 
 `/opt/bun/bin/bun --version` must report at least `1.3.14`. Every install, typecheck, test, build, and smoke command must exit with status zero before enabling autonomous execution.
@@ -181,6 +254,7 @@ ExecStart=/usr/bin/env bun dist/server.js
 Install and start the system unit:
 
 ```bash
+set -e
 sudo install -Dm644 systemd/linear-omp-agent.service.template \
   /etc/systemd/system/linear-omp-agent.service
 sudo systemctl daemon-reload
@@ -191,6 +265,7 @@ sudo systemctl status linear-omp-agent --no-pager
 Inspect logs and the local health endpoint:
 
 ```bash
+set -e
 sudo journalctl -u linear-omp-agent -n 100 --no-pager
 curl -fsS http://127.0.0.1:8787/healthz
 ```

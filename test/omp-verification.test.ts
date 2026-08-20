@@ -108,10 +108,17 @@ type FakeSessionControl = {
   readonly abortCalls: number;
 };
 
+type FakeSessionOptions = {
+  onPrompt?: (control: FakeSessionControl) => void | Promise<void>;
+  onAbort?: (control: FakeSessionControl) => void | Promise<void>;
+  onDispose?: (control: FakeSessionControl) => void | Promise<void>;
+};
+
 function fakeSession(
   root: string,
-  onPrompt?: (control: FakeSessionControl) => void | Promise<void>,
+  options: FakeSessionOptions | FakeSessionOptions["onPrompt"] = {},
 ): FakeSessionControl {
+  const configured: FakeSessionOptions = typeof options === "function" ? { onPrompt: options } : options;
   const listeners = new Set<(event: AgentSessionEvent) => void>();
   const promptStarted = deferred<void>();
   const disposeFinished = deferred<void>();
@@ -136,15 +143,17 @@ function fakeSession(
     async promptCustomMessage(_message: unknown, options: { queueChipText?: string }) {
       promptText = options.queueChipText ?? "";
       promptStarted.resolve();
-      await onPrompt?.(control);
+      await configured.onPrompt?.(control);
     },
     async abort() {
       abortCalls += 1;
+      await configured.onAbort?.(control);
       streaming = false;
     },
     async dispose() {
       streaming = false;
       disposeCalls += 1;
+      await configured.onDispose?.(control);
       disposeFinished.resolve();
     },
   } as OmpVerificationSession;
@@ -356,6 +365,8 @@ test("turns timeout into FAIL evidence, aborts, and disposes without provider ca
   assert.match(result.evidence[0]?.detail ?? "", /timed out/i);
   assert.equal(control.abortCalls, 1);
   assert.equal(control.disposed, true);
+  assert.doesNotMatch(result.summary, /abort failed|dispose failed/i);
+  assert.equal(result.evidence.some(({ detail }) => /abort failed|dispose failed/i.test(detail)), false);
 });
 
 test("disposes a session that resolves after the whole-operation deadline without prompting it", async () => {
@@ -379,6 +390,81 @@ test("disposes a session that resolves after the whole-operation deadline withou
   assert.equal(control.promptText, "");
   assert.equal(control.abortCalls, 0);
   assert.equal(control.disposeCalls, 1);
+});
+
+test("bounds delayed verification abort and still begins disposal", async () => {
+  const { runOmpVerification } = await runnerModule();
+  const root = worktree();
+  const control = fakeSession(root, {
+    onPrompt: () => new Promise(() => {}),
+    onAbort: () => new Promise(() => {}),
+  });
+
+  const result = await runOmpVerification(verificationInput(
+    root,
+    async () => control.session,
+    { timeoutMs: 5 },
+  ));
+
+  assert.equal(result.classification, "FAIL");
+  assert.match(result.summary, /abort failed.*timed out/i);
+  assert.equal(control.abortCalls, 1);
+  assert.equal(control.disposed, true);
+  assert.equal(control.disposeCalls, 1);
+});
+
+test("bounds delayed verification disposal after cleanup admission", async () => {
+  const { runOmpVerification } = await runnerModule();
+  const root = worktree();
+  const control = fakeSession(root, {
+    onPrompt(active) {
+      active.emit(yieldEvent(pass));
+      active.emit(agentEnd(true));
+    },
+    onDispose: () => new Promise(() => {}),
+  });
+
+  const result = await runOmpVerification(verificationInput(
+    root,
+    async () => control.session,
+    { timeoutMs: 5 },
+  ));
+
+  assert.equal(result.classification, "FAIL");
+  assert.match(result.summary, /dispose failed.*timed out/i);
+  assert.equal(control.disposed, true);
+  assert.equal(control.disposeCalls, 1);
+});
+
+test("cancellation aborts verification setup without suppressing cleanup", async () => {
+  const { runOmpVerification } = await runnerModule();
+  const root = worktree();
+  const control = fakeSession(root);
+  const controller = new AbortController();
+  const commandStarted = deferred<void>();
+  let receivedSignal: AbortSignal | undefined;
+  let created = false;
+
+  const pending = runOmpVerification(verificationInput(root, async () => {
+    created = true;
+    return control.session;
+  }, {
+    signal: controller.signal,
+    runVerificationCommand: async ({ signal }) => {
+      receivedSignal = signal;
+      commandStarted.resolve();
+      await new Promise<void>((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      return { exitCode: 0 };
+    },
+  }));
+  await commandStarted.promise;
+  controller.abort(new Error("ownership lost"));
+  const result = await pending;
+
+  assert.equal(result.classification, "FAIL");
+  assert.match(result.summary, /ownership lost/i);
+  assert.equal(receivedSignal?.aborted, true);
+  assert.equal(created, false);
 });
 
 test("aborts a hanging command rerun at the verification deadline without prompting OMP", async () => {

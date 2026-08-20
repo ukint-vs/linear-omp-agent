@@ -2,6 +2,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { config } from "../config.js";
 import {
+  canonicalRepositoryUrl,
   createDraftPullRequest,
   createIssueWorktree,
   fetchBase,
@@ -10,10 +11,12 @@ import {
   markPullRequestReady,
   pushStoredBranch,
   removeCleanWorktree,
+  restoreIssueWorktree,
   validateBranchName,
   validateImplementedWorktree,
   validateRepository,
   type RepositoryInfo,
+  type WorktreeInspection,
 } from "../git/repository.js";
 import {
   createAgentActivity,
@@ -28,23 +31,42 @@ import {
   queueOmpFollowUp,
   runOmpImplementation,
   runOmpVerification,
+  OmpNotQuiescedError,
   type OmpImplementationResult,
+  type OmpVerificationResult,
   type RunOmpImplementationOptions,
 } from "../omp/runner.js";
 import { formatElapsed } from "../progress.js";
 import { openBridgeStore, type BridgeStore, type RunRecord } from "../state/store.js";
 import {
   evaluateCheapIssueGates,
+  extractVerificationCommands,
   runOmpPreflight,
+  OmpPreflightNotQuiescedError,
+  SpecificationPathError,
   validateSpecificationPaths,
   type PreflightResult,
 } from "./preflight.js";
 
+type PreflightFailureStage = "repository" | "fetch" | "worktree" | "validation";
+
 type ActiveRun = {
   agentSessionId: string;
+  cleanupStarted: boolean;
+  controller: AbortController;
   lastStartedAtMs: number;
+  ownerToken: symbol;
   pendingPayload?: AgentSessionWebhook;
+  preflightBaseSha?: string;
+  preflightWorktreePath?: string;
+  preflightRepo?: string;
+  preflightStage: PreflightFailureStage;
+  preflightVerificationCommands?: string[];
+  quiesced: Promise<void>;
+  quiescenceError?: Error;
+  resolveQuiesced(): void;
   stopped: boolean;
+  worktreeReady: boolean;
 };
 
 export type AgentSessionWebhook = {
@@ -85,6 +107,7 @@ type DispatcherDependencies = {
   fetchBase: typeof fetchBase;
   createIssueWorktree: typeof createIssueWorktree;
   removeCleanWorktree: typeof removeCleanWorktree;
+  restoreIssueWorktree?: typeof restoreIssueWorktree;
   inspectWorktree?: typeof inspectWorktree;
   evaluateCheapIssueGates: typeof evaluateCheapIssueGates;
   validateSpecificationPaths: typeof validateSpecificationPaths;
@@ -92,7 +115,10 @@ type DispatcherDependencies = {
   executeReadyIssue(
     payload: AgentSessionWebhook,
     run: RunRecord,
-    options: Pick<RunOmpImplementationOptions, "sessionId" | "onSessionCreated">,
+    options: Pick<
+      RunOmpImplementationOptions,
+      "sessionId" | "onSessionCreated" | "signal" | "verificationCommands"
+    >,
   ): Promise<OmpImplementationResult>;
   validateImplementedWorktree: typeof validateImplementedWorktree;
   pushStoredBranch?: typeof pushStoredBranch;
@@ -110,9 +136,60 @@ type DispatcherDependencies = {
   queueOmpFollowUp?: typeof queueOmpFollowUp;
 };
 export type Dispatcher = {
+  abortRunByIssue(issueId: string): Promise<void>;
   handleAgentSessionWebhook(payload: AgentSessionWebhook): Promise<void>;
+  resumePrPending(run: RunRecord): Promise<void>;
   resumePreflightRun(record: RunRecord): Promise<void>;
 };
+
+type PrPendingEvidence = {
+  classification: "PR_PENDING";
+  implementation: OmpImplementationResult;
+  summary: string;
+  evidence: Array<{ path: string; line: number; detail: string }>;
+  verificationCommands: string[];
+  verification?: OmpVerificationResult;
+  error?: string;
+};
+
+type ImplementationFailureEvidence = {
+  classification: "IMPLEMENTATION_FAILED";
+  phase: "implementation";
+  failureKind: string;
+  summary: string;
+  detail: string;
+  evidence: Array<{ path: string; line: number; detail: string }>;
+  specPaths: string[];
+  assumptions: string[];
+  result: OmpImplementationResult;
+  verificationCommands: string[];
+  error?: string;
+};
+
+type PreflightFailureEvidence = {
+  classification: "PREFLIGHT_FAILED";
+  phase: "preflight";
+  stage: PreflightFailureStage;
+  summary: string;
+  detail: string;
+  evidence: Array<{ path: string; line: number; detail: string }>;
+  specPaths: string[];
+  assumptions: string[];
+  repo: string;
+  baseBranch: string;
+  baseSha: string | null;
+  worktree: string;
+  branch: string;
+  verificationCommands: string[];
+  error?: string;
+};
+
+class OperationOwnershipLostError extends Error {
+  constructor() {
+    super("Durable execution ownership changed or the operation was stopped.");
+    this.name = "OperationOwnershipLostError";
+  }
+}
 
 
 function issueLabel(payload: AgentSessionWebhook): string {
@@ -150,6 +227,21 @@ export function crashActivityBody(error: Error, elapsedMs?: number): string {
 
 function compactEvidence(value: unknown): string {
   return JSON.stringify(value);
+}
+function canonicalRepositoryIdentity(value: string): string {
+  try {
+    return canonicalRepositoryUrl(value);
+  } catch {
+    return "[invalid repository URL]";
+  }
+}
+
+function safeErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.replace(
+    /\b[a-z][a-z\d+.-]*:\/\/[^\s"'<>]+/gi,
+    (candidate) => canonicalRepositoryIdentity(candidate.replace(/[),.;]+$/, "")),
+  );
 }
 
 function elicitationBody(
@@ -195,6 +287,125 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
   const createPullRequest = dependencies.createDraftPullRequest ?? createDraftPullRequest;
   const verifyPullRequest = dependencies.runOmpVerification ?? runOmpVerification;
   const readyPullRequest = dependencies.markPullRequestReady ?? markPullRequestReady;
+  const restoreWorktree = dependencies.restoreIssueWorktree ?? restoreIssueWorktree;
+
+  function beginActiveRun(issueId: string, agentSessionId: string): ActiveRun | undefined {
+    if (activeRuns.has(issueId)) return undefined;
+    let resolveQuiesced!: () => void;
+    const quiesced = new Promise<void>((resolve) => {
+      resolveQuiesced = resolve;
+    });
+    const active: ActiveRun = {
+      agentSessionId,
+      cleanupStarted: false,
+      controller: new AbortController(),
+      lastStartedAtMs: performance.now(),
+      ownerToken: Symbol(issueId),
+      pendingPayload: undefined,
+      preflightStage: "repository",
+      quiesced,
+      resolveQuiesced,
+      stopped: false,
+      worktreeReady: false,
+    };
+    activeRuns.set(issueId, active);
+    return active;
+  }
+
+  function ownedRecord(
+    active: ActiveRun,
+    issueId: string,
+    states: readonly RunRecord["state"][],
+  ): RunRecord | undefined {
+    const registered = activeRuns.get(issueId);
+    if (
+      registered?.ownerToken !== active.ownerToken
+      || active.stopped
+      || active.controller.signal.aborted
+    ) return undefined;
+    const current = dependencies.store.getByIssueId(issueId);
+    return current?.linearSessionId === active.agentSessionId && states.includes(current.state)
+      ? current
+      : undefined;
+  }
+
+  function requireOwnedRecord(
+    active: ActiveRun,
+    issueId: string,
+    states: readonly RunRecord["state"][],
+  ): RunRecord {
+    const current = ownedRecord(active, issueId, states);
+    if (!current) throw new OperationOwnershipLostError();
+    return current;
+  }
+
+  function readPrPending(lastError: string | null): PrPendingEvidence | undefined {
+    if (!lastError) return undefined;
+    try {
+      const value = JSON.parse(lastError) as Partial<PrPendingEvidence>;
+      if (
+        value.classification !== "PR_PENDING"
+        || value.implementation?.outcome !== "IMPLEMENTED"
+        || !Array.isArray(value.verificationCommands)
+        || value.verificationCommands.some((command) => typeof command !== "string")
+      ) return undefined;
+      return value as PrPendingEvidence;
+    } catch {
+      return undefined;
+    }
+  }
+  function readImplementationFailure(lastError: string | null): ImplementationFailureEvidence | undefined {
+    if (!lastError) return undefined;
+    try {
+      const value = JSON.parse(lastError) as Partial<ImplementationFailureEvidence>;
+      if (
+        value.classification !== "IMPLEMENTATION_FAILED"
+        || value.phase !== "implementation"
+        || !value.result
+        || typeof value.result.outcome !== "string"
+        || !Array.isArray(value.verificationCommands)
+        || value.verificationCommands.some((command) => typeof command !== "string")
+      ) return undefined;
+      return value as ImplementationFailureEvidence;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function readPreflightFailure(lastError: string | null): PreflightFailureEvidence | undefined {
+    if (!lastError) return undefined;
+    try {
+      const value = JSON.parse(lastError) as Partial<PreflightFailureEvidence>;
+      if (
+        value.classification !== "PREFLIGHT_FAILED"
+        || value.phase !== "preflight"
+        || !["repository", "fetch", "worktree", "validation"].includes(value.stage ?? "")
+        || typeof value.repo !== "string"
+        || typeof value.baseBranch !== "string"
+        || (value.baseSha !== null && typeof value.baseSha !== "string")
+        || typeof value.worktree !== "string"
+        || typeof value.branch !== "string"
+        || !Array.isArray(value.verificationCommands)
+        || value.verificationCommands.some((command) => typeof command !== "string")
+      ) return undefined;
+      return value as PreflightFailureEvidence;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function readVerificationCommands(lastError: string | null): string[] | undefined {
+    if (!lastError) return undefined;
+    try {
+      const value = JSON.parse(lastError) as { verificationCommands?: unknown };
+      return Array.isArray(value.verificationCommands)
+          && value.verificationCommands.every((command) => typeof command === "string")
+        ? value.verificationCommands
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
 
   async function recordWaitingForAgent(
     issue: IssueExecutionContext,
@@ -202,12 +413,16 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
     expected: RunRecord["state"][],
     summary: string,
   ): Promise<void> {
+    const verificationCommands = readVerificationCommands(
+      dependencies.store.getByIssueId(issue.id)?.lastError ?? null,
+    );
     const result = {
       classification: "WAITING_FOR_AGENT",
       summary,
       evidence: [{ path: `linear:${issue.identifier}`, line: 1, detail: summary }],
       specPaths: [],
       assumptions: [],
+      ...(verificationCommands ? { verificationCommands } : {}),
     };
     dependencies.store.transition(issue.id, expected, "waiting_for_agent", {
       lastError: compactEvidence(result),
@@ -284,7 +499,7 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
     try {
       repository = await dependencies.validateRepository(dependencies.repoRoot);
     } catch (error) {
-      details.push(`Configured repository is unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      details.push(`Configured repository is unavailable: ${safeErrorMessage(error)}`);
     }
 
     if (run.issueIdentifier !== issue.identifier) {
@@ -304,13 +519,22 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
       details.push(`Stored worktree ${storedWorktree} does not match ${expectedWorktree}`);
     }
     if (repository) {
-      if (run.repo !== repository.remoteUrl) {
-        details.push(`Stored repository ${run.repo} does not match ${repository.remoteUrl}`);
+      const storedRepo = canonicalRepositoryIdentity(run.repo);
+      const liveRepo = canonicalRepositoryIdentity(repository.remoteUrl);
+      if (run.repo !== storedRepo) {
+        try {
+          dependencies.store.transition(run.linearIssueId, [run.state], run.state, { repo: storedRepo });
+        } catch (error) {
+          details.push(`Stored repository could not be migrated: ${safeErrorMessage(error)}`);
+        }
+      }
+      if (storedRepo !== liveRepo) {
+        details.push(`Stored repository ${storedRepo} does not match ${liveRepo}`);
       }
       try {
         await dependencies.validateBranchName(repository.root, run.branch);
       } catch (error) {
-        details.push(`Stored branch is invalid: ${error instanceof Error ? error.message : String(error)}`);
+        details.push(`Stored branch is invalid: ${safeErrorMessage(error)}`);
       }
       if (storedWorktree === expectedWorktree) {
         try {
@@ -321,6 +545,9 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
           if (inspection.branch !== run.branch) {
             details.push(`Worktree branch ${inspection.branch} does not match stored branch ${run.branch}`);
           }
+          if (!inspection.clean) {
+            details.push("Stored worktree is dirty; manual recovery is required before retry");
+          }
           if (!inspection.locked) details.push("Stored worktree is not locked");
           const expectedLockReason = `Linear ${issue.identifier}`;
           if (inspection.lockReason !== expectedLockReason) {
@@ -329,7 +556,7 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
             );
           }
         } catch (error) {
-          details.push(`Stored worktree is unavailable: ${error instanceof Error ? error.message : String(error)}`);
+          details.push(`Stored worktree is unavailable: ${safeErrorMessage(error)}`);
         }
       }
     }
@@ -344,43 +571,71 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
     };
   }
 
-  async function recordPreflightFailure(run: RunRecord, error: unknown): Promise<void> {
-    const failure = error instanceof Error ? error : new Error(String(error));
+  async function recordPreflightFailure(
+    run: RunRecord,
+    error: unknown,
+    stage: PreflightFailureStage = "validation",
+    partial: Partial<Pick<PreflightFailureEvidence, "repo" | "baseSha" | "worktree" | "verificationCommands">> = {},
+  ): Promise<void> {
     const current = dependencies.store.getByIssueId(run.linearIssueId);
-    if (
-      current?.linearSessionId === run.linearSessionId
-      && (current.state === "queued" || current.state === "preflight")
-    ) {
+    if (!current || current.linearSessionId !== run.linearSessionId) return;
+    const detail = safeErrorMessage(error);
+    const repo = canonicalRepositoryIdentity(partial.repo ?? current.repo);
+    const baseSha = partial.baseSha !== undefined ? partial.baseSha : current.baseSha;
+    const worktree = partial.worktree ?? current.worktree;
+    const verificationCommands = partial.verificationCommands
+      ?? readVerificationCommands(current.lastError)
+      ?? [];
+    const evidence: PreflightFailureEvidence = {
+      classification: "PREFLIGHT_FAILED",
+      phase: "preflight",
+      stage,
+      summary: `Preflight failed during ${stage} setup.`,
+      detail,
+      evidence: [{ path: `linear:${current.issueIdentifier}`, line: 1, detail }],
+      specPaths: [],
+      assumptions: [],
+      repo,
+      baseBranch: current.baseBranch,
+      baseSha,
+      worktree,
+      branch: current.branch,
+      verificationCommands,
+      error: detail,
+    };
+    const expected = ["queued", "preflight", "failed", "blocked"] as const;
+    if (expected.includes(current.state as typeof expected[number])) {
       dependencies.store.transition(run.linearIssueId, [current.state], "failed", {
-        lastError: compactEvidence({
-          classification: "FAILED",
-          summary: failure.message,
-          evidence: [],
-          specPaths: [],
-          assumptions: [],
-        }),
+        repo,
+        baseSha,
+        worktree,
+        lastError: compactEvidence(evidence),
       });
     }
-    await dependencies.createAgentActivity(run.linearSessionId, {
+    const owner = dependencies.store.getByIssueId(run.linearIssueId);
+    if (!owner || owner.linearSessionId !== run.linearSessionId) return;
+    await dependencies.createAgentActivity(owner.linearSessionId, {
       type: "error",
-      body: `Preflight failed: ${failure.message}`,
+      body: `Preflight failed during ${stage}: ${detail}`.slice(0, MAX_LINEAR_BODY_CHARS),
     }).catch((activityError: Error) => {
       console.error("failed to create preflight error activity", { message: activityError.message });
     });
-  }
 
+  }
   async function continuePreflight(
     payload: AgentSessionWebhook,
     issue: IssueExecutionContext,
     initialRun: RunRecord,
+    active: ActiveRun,
     worktreePath?: string,
     reuseWorktree = false,
   ): Promise<void> {
     const agentSessionId = initialRun.linearSessionId;
-    let run = initialRun;
+    let run = requireOwnedRecord(active, issue.id, ["preflight"]);
+    active.preflightStage = "validation";
     const gate = dependencies.evaluateCheapIssueGates(issue);
-
     if (issue.state.type === "started") {
+      requireOwnedRecord(active, issue.id, ["preflight"]);
       await recordWaitingForAgent(
         issue,
         agentSessionId,
@@ -390,17 +645,47 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
       return;
     }
     if (!gate.ok) {
+      requireOwnedRecord(active, issue.id, ["preflight"]);
       await blockRun(issue, agentSessionId, gate.result, worktreePath);
+      return;
+    }
+    const verificationCommands = extractVerificationCommands(gate.task.verification);
+    active.preflightVerificationCommands = verificationCommands;
+    if (verificationCommands.length === 0) {
+      await blockRun(
+        issue,
+        agentSessionId,
+        preflightFinding(
+          issue,
+          "UNDERSPECIFIED",
+          "Verification must contain at least one executable command.",
+          "No canonical command could be extracted from the Verification Markdown.",
+        ),
+        worktreePath,
+      );
       return;
     }
 
     if (!reuseWorktree) {
+      active.preflightStage = "repository";
       const repository = await dependencies.validateRepository(dependencies.repoRoot);
+      const repositoryUrl = canonicalRepositoryIdentity(repository.remoteUrl);
+      active.preflightRepo = repositoryUrl;
+      requireOwnedRecord(active, issue.id, ["preflight"]);
+      active.preflightStage = "validation";
       await dependencies.validateBranchName(repository.root, issue.branchName);
+      requireOwnedRecord(active, issue.id, ["preflight"]);
       let baseSha = run.baseSha;
       if (baseSha) {
-        if (run.repo !== repository.remoteUrl) {
-          throw new Error(`Stored repository ${run.repo} does not match ${repository.remoteUrl}`);
+        const storedRepo = canonicalRepositoryIdentity(run.repo);
+        if (storedRepo !== repositoryUrl) {
+          throw new Error(`Stored repository ${storedRepo} does not match ${repositoryUrl}`);
+        }
+        if (run.repo !== repositoryUrl) {
+          requireOwnedRecord(active, issue.id, ["preflight"]);
+          run = dependencies.store.transition(issue.id, ["preflight"], "preflight", {
+            repo: repositoryUrl,
+          });
         }
         if (run.baseBranch !== dependencies.baseBranch) {
           throw new Error(`Stored base branch ${run.baseBranch} does not match ${dependencies.baseBranch}`);
@@ -409,14 +694,24 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
           throw new Error(`Stored branch ${run.branch} does not match ${issue.branchName}`);
         }
       } else {
-        baseSha = await dependencies.fetchBase(repository.root, dependencies.baseBranch);
         run = dependencies.store.transition(issue.id, ["preflight"], "preflight", {
-          repo: repository.remoteUrl,
+          repo: repositoryUrl,
+          baseBranch: dependencies.baseBranch,
+          branch: issue.branchName,
+        });
+        requireOwnedRecord(active, issue.id, ["preflight"]);
+        active.preflightStage = "fetch";
+        baseSha = await dependencies.fetchBase(repository.root, dependencies.baseBranch);
+        active.preflightBaseSha = baseSha;
+        requireOwnedRecord(active, issue.id, ["preflight"]);
+        run = dependencies.store.transition(issue.id, ["preflight"], "preflight", {
+          repo: repositoryUrl,
           baseBranch: dependencies.baseBranch,
           baseSha,
           branch: issue.branchName,
         });
       }
+      active.preflightStage = "worktree";
       worktreePath = await dependencies.createIssueWorktree({
         repoRoot: repository.root,
         worktreeRoot: dependencies.worktreeRoot,
@@ -425,26 +720,51 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
         baseBranch: dependencies.baseBranch,
         baseSha,
       });
+      active.preflightWorktreePath = worktreePath;
+      active.worktreeReady = true;
+      requireOwnedRecord(active, issue.id, ["preflight"]);
       run = dependencies.store.transition(issue.id, ["preflight"], "preflight", {
         worktree: worktreePath,
       });
     }
+    active.preflightStage = "validation";
     if (!worktreePath) throw new Error("Preflight worktree is missing");
-
-    const specPaths = await dependencies.validateSpecificationPaths(worktreePath, gate.task.specification);
+    let specPaths: string[];
+    try {
+      specPaths = await dependencies.validateSpecificationPaths(worktreePath, gate.task.specification);
+    } catch (error) {
+      if (!(error instanceof SpecificationPathError)) throw error;
+      requireOwnedRecord(active, issue.id, ["preflight"]);
+      await blockRun(
+        issue,
+        agentSessionId,
+        preflightFinding(
+          issue,
+          "BLOCKED",
+          "A referenced specification path cannot be validated.",
+          error.message,
+        ),
+        worktreePath,
+      );
+      return;
+    }
+    requireOwnedRecord(active, issue.id, ["preflight"]);
     const preflight = await dependencies.runOmpPreflight({
       issue,
       worktreePath,
       specPaths,
       sessionDir: dependencies.ompSessionDir,
       timeoutMs: dependencies.ompTimeoutMs,
+      signal: active.controller.signal,
     });
+    requireOwnedRecord(active, issue.id, ["preflight"]);
     if (preflight.classification !== "READY") {
       await blockRun(issue, agentSessionId, preflight, worktreePath);
       return;
     }
 
     const finalIssue = await dependencies.getIssueExecutionContext(issue.identifier);
+    requireOwnedRecord(active, issue.id, ["preflight"]);
     if (finalIssue.state.type === "started") {
       await recordWaitingForAgent(
         finalIssue,
@@ -457,6 +777,24 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
     const finalGate = dependencies.evaluateCheapIssueGates(finalIssue);
     if (!finalGate.ok) {
       await blockRun(finalIssue, agentSessionId, finalGate.result, worktreePath);
+      return;
+    }
+    const finalVerificationCommands = extractVerificationCommands(finalGate.task.verification);
+    if (
+      finalVerificationCommands.length !== verificationCommands.length
+      || finalVerificationCommands.some((command, index) => command !== verificationCommands[index])
+    ) {
+      await blockRun(
+        finalIssue,
+        agentSessionId,
+        preflightFinding(
+          finalIssue,
+          "BLOCKED",
+          "The Verification contract changed during preflight.",
+          "Retry after the issue's ordered Verification commands are stable.",
+        ),
+        worktreePath,
+      );
       return;
     }
 
@@ -476,12 +814,21 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
       return;
     }
 
+    run = dependencies.store.transition(finalIssue.id, ["preflight"], "preflight", {
+      lastError: compactEvidence({
+        classification: "IMPLEMENTATION_PENDING",
+        summary: "Preflight passed; implementation is pending.",
+        verificationCommands,
+      }),
+    });
+    requireOwnedRecord(active, finalIssue.id, ["preflight"]);
     await dependencies.setIssueState(finalIssue.id, startedStates[0].id);
+    if (!ownedRecord(active, finalIssue.id, ["preflight"])) return;
     try {
-      run = dependencies.store.transition(finalIssue.id, ["preflight"], "running", { lastError: null });
+      run = dependencies.store.transition(finalIssue.id, ["preflight"], "running");
     } catch (error) {
       const current = dependencies.store.getByIssueId(finalIssue.id);
-      if (current?.state === "preflight") {
+      if (current?.state === "preflight" && current.linearSessionId === agentSessionId) {
         await recordWaitingForAgent(
           finalIssue,
           agentSessionId,
@@ -498,12 +845,15 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
       return;
     }
 
-    await executeImplementation(payload, finalIssue, run);
+    requireOwnedRecord(active, finalIssue.id, ["running"]);
+    await executeImplementation(payload, finalIssue, run, verificationCommands, active);
   }
 
   async function resumePreflightRun(record: RunRecord): Promise<void> {
     if (record.state !== "queued" && record.state !== "preflight") return;
     if (resumingPreflights.has(record.linearIssueId)) return;
+    const active = beginActiveRun(record.linearIssueId, record.linearSessionId);
+    if (!active) return;
     resumingPreflights.add(record.linearIssueId);
     try {
       const current = dependencies.store.getByIssueId(record.linearIssueId);
@@ -514,6 +864,7 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
       ) return;
 
       const issue = await dependencies.getIssueExecutionContext(current.issueIdentifier);
+      requireOwnedRecord(active, current.linearIssueId, ["queued", "preflight"]);
       if (issue.id !== current.linearIssueId || issue.identifier !== current.issueIdentifier) {
         throw new Error(
           `Stored issue ${current.issueIdentifier} (${current.linearIssueId}) does not match `
@@ -525,22 +876,35 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
       let worktreePath: string | undefined;
       let reuseWorktree = false;
       if (run.state === "queued") {
+        requireOwnedRecord(active, run.linearIssueId, ["queued"]);
         run = dependencies.store.transition(run.linearIssueId, ["queued"], "preflight");
       } else if (run.baseSha) {
+        active.preflightStage = "repository";
         const repository = await dependencies.validateRepository(dependencies.repoRoot);
-        if (run.repo !== repository.remoteUrl) {
-          throw new Error(`Stored repository ${run.repo} does not match ${repository.remoteUrl}`);
+        const repositoryUrl = canonicalRepositoryIdentity(repository.remoteUrl);
+        active.preflightRepo = repositoryUrl;
+        requireOwnedRecord(active, run.linearIssueId, ["preflight"]);
+        const storedRepo = canonicalRepositoryIdentity(run.repo);
+        if (storedRepo !== repositoryUrl) {
+          throw new Error(`Stored repository ${storedRepo} does not match ${repositoryUrl}`);
+        }
+        if (run.repo !== repositoryUrl) {
+          run = dependencies.store.transition(run.linearIssueId, ["preflight"], "preflight", {
+            repo: repositoryUrl,
+          });
         }
         const expectedWorktree = path.resolve(dependencies.worktreeRoot, issue.identifier);
         if (path.resolve(run.worktree) !== expectedWorktree) {
           throw new Error(`Stored worktree ${run.worktree} does not match ${expectedWorktree}`);
         }
-        let inspection: Awaited<ReturnType<typeof inspectWorktree>> | undefined;
+        active.preflightStage = "validation";
+        let inspection: WorktreeInspection | undefined;
         try {
           inspection = await inspectStoredWorktree(repository.root, run.worktree);
         } catch {
           inspection = undefined;
         }
+        requireOwnedRecord(active, run.linearIssueId, ["preflight"]);
         if (inspection) {
           if (inspection.path !== expectedWorktree) {
             throw new Error(`Git resolved stored worktree to ${inspection.path}, expected ${expectedWorktree}`);
@@ -554,6 +918,8 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
           }
           worktreePath = run.worktree;
           reuseWorktree = true;
+          active.preflightWorktreePath = run.worktree;
+          active.worktreeReady = true;
         }
       }
 
@@ -569,11 +935,27 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
             description: issue.description,
           },
         },
-      }, issue, run, worktreePath, reuseWorktree);
+      }, issue, run, active, worktreePath, reuseWorktree);
     } catch (error) {
-      await recordPreflightFailure(record, error);
+      if (error instanceof OmpPreflightNotQuiescedError) active.quiescenceError = error;
+      if (!(error instanceof OperationOwnershipLostError) && !active.stopped) {
+        await recordPreflightFailure(record, error, active.preflightStage, {
+          repo: active.preflightRepo,
+          baseSha: active.preflightBaseSha,
+          worktree: active.preflightWorktreePath,
+          verificationCommands: active.preflightVerificationCommands,
+        });
+      }
     } finally {
-      resumingPreflights.delete(record.linearIssueId);
+      try {
+        await finishLatePreflightCleanup(active, record.linearIssueId);
+      } finally {
+        active.resolveQuiesced();
+        if (activeRuns.get(record.linearIssueId)?.ownerToken === active.ownerToken) {
+          activeRuns.delete(record.linearIssueId);
+        }
+        resumingPreflights.delete(record.linearIssueId);
+      }
     }
   }
 
@@ -596,29 +978,56 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
     });
   }
 
-  async function stopOwnedRun(active: ActiveRun | undefined, run: RunRecord): Promise<boolean> {
+  async function quiesceRun(
+    issueId: string,
+    fallbackSessionId?: string,
+  ): Promise<{ aborted: boolean; abortError?: Error }> {
+    const active = activeRuns.get(issueId);
     if (active) {
       active.stopped = true;
       active.pendingPayload = undefined;
+      active.controller.abort(new Error("Stopped by owning Agent Session."));
     }
 
-    let aborted = false;
+    const run = dependencies.store.getByIssueId(issueId);
+    const sessionId = active?.agentSessionId ?? run?.linearSessionId ?? fallbackSessionId;
+    let aborted = Boolean(active);
     let abortError: Error | undefined;
-    try {
-      aborted = await abortSession(active?.agentSessionId ?? run.linearSessionId);
-    } catch (error) {
-      abortError = error instanceof Error ? error : new Error(String(error));
+    if (sessionId) {
+      try {
+        aborted = await abortSession(sessionId) || aborted;
+      } catch (error) {
+        abortError = error instanceof Error ? error : new Error(String(error));
+      }
     }
+    if (active) await active.quiesced;
+    return { aborted, abortError: active?.quiescenceError ?? abortError };
+  }
+  async function abortRunByIssue(issueId: string): Promise<void> {
+    const { abortError } = await quiesceRun(issueId);
+    if (abortError) throw abortError;
+  }
 
+  async function stopOwnedRun(active: ActiveRun | undefined, run: RunRecord): Promise<boolean> {
+    const { aborted, abortError } = await quiesceRun(run.linearIssueId, run.linearSessionId);
     const current = dependencies.store.getByIssueId(run.linearIssueId);
     if (
       current?.linearSessionId !== run.linearSessionId
-      || (current.state !== "running" && current.state !== "waiting_for_agent")
-    ) {
-      return aborted;
+      || !["queued", "preflight", "running", "waiting_for_agent", "pr_open"].includes(current.state)
+    ) return aborted;
+
+    if (current.state === "queued" || (current.state === "preflight" && !active?.worktreeReady)) {
+      dependencies.store.transition(run.linearIssueId, [current.state], "cancelled", {
+        lastError: null,
+      });
+      return true;
     }
 
-    const canCleanup = aborted || (!active && !abortError && current.state === "waiting_for_agent");
+    const canCleanup = !active?.quiescenceError && (
+      Boolean(active)
+      || aborted
+      || (!abortError && ["preflight", "waiting_for_agent", "pr_open"].includes(current.state))
+    );
     const evidence = [{
       path: `linear:${run.issueIdentifier}`,
       line: 1,
@@ -643,24 +1052,15 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
       terminalResult: cancellation,
     });
     if (!canCleanup) {
-      dependencies.store.transition(
-        run.linearIssueId,
-        [current.state],
-        current.state,
-        {
-          lastError: compactEvidence(pendingCleanup("OMP abort was not confirmed; cleanup is deferred")),
-        },
-      );
+      dependencies.store.transition(run.linearIssueId, [current.state], current.state, {
+        lastError: compactEvidence(pendingCleanup("OMP abort was not confirmed; cleanup is deferred")),
+      });
       return aborted;
     }
-    const marked = dependencies.store.transition(
-      run.linearIssueId,
-      [current.state],
-      current.state,
-      {
-        lastError: compactEvidence(pendingCleanup("durable cleanup marker recorded before terminal transition")),
-      },
-    );
+    const marked = dependencies.store.transition(run.linearIssueId, [current.state], current.state, {
+      lastError: compactEvidence(pendingCleanup("durable cleanup marker recorded before terminal transition")),
+    });
+    if (active) active.cleanupStarted = true;
     try {
       const cleanup = await dependencies.removeCleanWorktree(dependencies.repoRoot, marked.worktree);
       if (cleanup.removed) {
@@ -694,76 +1094,139 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
     return aborted;
   }
 
+  async function finishLatePreflightCleanup(active: ActiveRun, issueId: string): Promise<void> {
+    if (!active.stopped || active.cleanupStarted || !active.worktreeReady) return;
+    const current = dependencies.store.getByIssueId(issueId);
+    if (current?.state !== "cancelled" || current.linearSessionId !== active.agentSessionId) return;
+    active.cleanupStarted = true;
+    try {
+      const cleanup = await dependencies.removeCleanWorktree(dependencies.repoRoot, current.worktree);
+      if (!cleanup.removed) {
+        dependencies.store.transition(issueId, ["cancelled"], "cancelled", {
+          lastError: compactEvidence({
+            classification: "CLEANUP_RETAINED",
+            summary: "Stopped preflight worktree was retained.",
+            cleanup: cleanup.dirty ? "dirty_worktree_retained" : "worktree_retained",
+          }),
+        });
+      }
+    } catch (error) {
+      dependencies.store.transition(issueId, ["cancelled"], "cancelled", {
+        lastError: compactEvidence({
+          classification: "CLEANUP_RETAINED",
+          summary: "Stopped preflight worktree cleanup failed.",
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      });
+    }
+  }
+
   async function handleImplementedPullRequest(
     run: RunRecord,
     result: OmpImplementationResult,
     issue: IssueExecutionContext,
+    verificationCommands: string[],
+    active: ActiveRun,
   ): Promise<void> {
-    const owned = dependencies.store.getByIssueId(run.linearIssueId);
-    if (
-      !owned
-      || owned.state !== "running"
-      || owned.linearSessionId !== run.linearSessionId
-    ) return;
-
-    await pushBranch(dependencies.repoRoot, owned.worktree, owned.branch);
-    const existing = await queryPullRequests(
-      dependencies.repoRoot,
-      owned.branch,
-      owned.baseBranch,
-    );
-    if (existing.length === 0) {
-      await createPullRequest({
-        repoRoot: dependencies.repoRoot,
-        branch: owned.branch,
-        baseBranch: owned.baseBranch,
-        title: `${issue.identifier}: ${issue.title}`,
-        body: issue.url,
-      });
-    }
-
-    const pullRequests = (await queryPullRequests(
-      dependencies.repoRoot,
-      owned.branch,
-      owned.baseBranch,
-    )).filter((pullRequest) =>
-      pullRequest.headRefName === owned.branch && pullRequest.baseRefName === owned.baseBranch
-    );
-    if (pullRequests.length !== 1) {
-      throw new Error(
-        `expected exactly one pull request for ${owned.branch} -> ${owned.baseBranch}; found ${pullRequests.length}`,
-      );
-    }
-    const pullRequest = pullRequests[0]!;
-    if (pullRequest.state !== "OPEN" || !pullRequest.isDraft) {
-      throw new Error(
-        `pull request #${pullRequest.number} is not an OPEN draft `
-        + `(state=${pullRequest.state}, isDraft=${pullRequest.isDraft})`,
-      );
-    }
+    const pending: PrPendingEvidence = {
+      classification: "PR_PENDING",
+      evidence: [{
+        path: `linear:${issue.identifier}`,
+        line: 1,
+        detail: "Implementation commit and canonical verification commands are retained for PR recovery.",
+      }],
+      implementation: result,
+      summary: "Validated implementation is pending GitHub pull request processing.",
+      verificationCommands,
+    };
+    let pullRequestNumber = run.prNumber;
+    const initialState = run.state === "pr_open" ? "pr_open" : "running";
     try {
-      dependencies.store.transition(owned.linearIssueId, ["running"], "pr_open", {
+      let owned = requireOwnedRecord(active, run.linearIssueId, [initialState]);
+      if (!owned.baseSha) throw new Error("Stored base SHA is missing");
+      if (!result.commit) throw new Error("IMPLEMENTED result is missing its commit");
+      await dependencies.validateImplementedWorktree(
+        dependencies.repoRoot,
+        owned.worktree,
+        owned.branch,
+        owned.baseSha,
+        result.commit,
+      );
+      owned = requireOwnedRecord(active, run.linearIssueId, [initialState]);
+      await pushBranch(dependencies.repoRoot, owned.worktree, owned.branch);
+      owned = requireOwnedRecord(active, run.linearIssueId, [initialState]);
+
+      const existing = (await queryPullRequests(
+        dependencies.repoRoot,
+        owned.branch,
+        owned.baseBranch,
+      )).filter((pullRequest) =>
+        pullRequest.headRefName === owned.branch && pullRequest.baseRefName === owned.baseBranch
+      );
+      requireOwnedRecord(active, run.linearIssueId, [initialState]);
+      if (existing.length > 1) {
+        throw new Error(
+          `expected at most one pull request for ${owned.branch} -> ${owned.baseBranch}; found ${existing.length}`,
+        );
+      }
+      if (existing.length === 0) {
+        await createPullRequest({
+          repoRoot: dependencies.repoRoot,
+          branch: owned.branch,
+          baseBranch: owned.baseBranch,
+          title: `${issue.identifier}: ${issue.title}`,
+          body: issue.url,
+        });
+        requireOwnedRecord(active, run.linearIssueId, [initialState]);
+      }
+
+      const pullRequests = (await queryPullRequests(
+        dependencies.repoRoot,
+        owned.branch,
+        owned.baseBranch,
+      )).filter((pullRequest) =>
+        pullRequest.headRefName === owned.branch && pullRequest.baseRefName === owned.baseBranch
+      );
+      requireOwnedRecord(active, run.linearIssueId, [initialState]);
+      if (pullRequests.length !== 1) {
+        throw new Error(
+          `expected exactly one pull request for ${owned.branch} -> ${owned.baseBranch}; found ${pullRequests.length}`,
+        );
+      }
+      const pullRequest = pullRequests[0]!;
+      pullRequestNumber = pullRequest.number;
+      if (pullRequest.headRefOid !== result.commit) {
+        throw new Error(
+          `pull request #${pullRequest.number} head mismatch: expected ${result.commit}, got ${pullRequest.headRefOid}`,
+        );
+      }
+      if (pullRequest.state !== "OPEN") {
+        throw new Error(`pull request #${pullRequest.number} is not OPEN (state=${pullRequest.state})`);
+      }
+      owned = dependencies.store.transition(owned.linearIssueId, [initialState], "pr_open", {
         prNumber: pullRequest.number,
-        lastError: null,
+        lastError: compactEvidence(pending),
       });
-    } catch (error) {
-      const current = dependencies.store.getByIssueId(owned.linearIssueId);
-      if (current?.state === "pr_open" && current.prNumber === pullRequest.number) return;
-      throw error;
-    }
+      requireOwnedRecord(active, run.linearIssueId, ["pr_open"]);
 
-    try {
       const verification = await verifyPullRequest({
         issue,
         worktreePath: owned.worktree,
         baseBranch: owned.baseBranch,
-        verificationCommands: result.verification.map(({ command }) => command),
+        verificationCommands,
         sessionDir: dependencies.ompSessionDir,
         timeoutMs: dependencies.ompTimeoutMs,
+        signal: active.controller.signal,
       });
+      owned = requireOwnedRecord(active, run.linearIssueId, ["pr_open"]);
       if (verification.classification === "FAIL") {
         dependencies.store.transition(owned.linearIssueId, ["pr_open"], "waiting_for_agent", {
-          lastError: compactEvidence(verification),
+          lastError: compactEvidence({
+            ...pending,
+            summary: verification.summary,
+            evidence: verification.evidence,
+            verification,
+          }),
         });
         await dependencies.createAgentActivity(owned.linearSessionId, {
           type: "elicitation",
@@ -777,45 +1240,77 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
         return;
       }
 
-      const current = dependencies.store.getByIssueId(owned.linearIssueId);
-      if (current?.state !== "pr_open" || current.prNumber !== pullRequest.number) return;
-      if (!current.baseSha) throw new Error("Stored base SHA is missing");
+      if (!owned.baseSha) throw new Error("Stored base SHA is missing");
       if (!result.commit) throw new Error("IMPLEMENTED result is missing its commit");
-      const inspection = await inspectStoredWorktree(dependencies.repoRoot, current.worktree);
+      const inspection = await inspectStoredWorktree(dependencies.repoRoot, owned.worktree);
+      owned = requireOwnedRecord(active, run.linearIssueId, ["pr_open"]);
       if (!inspection.clean) throw new Error(`verified worktree is dirty: ${inspection.path}`);
-      if (inspection.branch !== current.branch) {
+      if (inspection.branch !== owned.branch) {
         throw new Error(
-          `verified worktree branch mismatch: expected ${current.branch}, got ${inspection.branch || "(detached HEAD)"}`,
+          `verified worktree branch mismatch: expected ${owned.branch}, got ${inspection.branch || "(detached HEAD)"}`,
         );
       }
       if (inspection.head !== result.commit) {
         throw new Error(`verified worktree commit mismatch: expected ${result.commit}, got ${inspection.head}`);
       }
-      if (inspection.head === current.baseSha) {
-        throw new Error(`verified worktree did not advance base: HEAD is ${current.baseSha}`);
+      if (inspection.head === owned.baseSha) {
+        throw new Error(`verified worktree did not advance base: HEAD is ${owned.baseSha}`);
       }
-      await readyPullRequest(dependencies.repoRoot, pullRequest.number);
+
+      const beforeReady = (await queryPullRequests(
+        dependencies.repoRoot,
+        owned.branch,
+        owned.baseBranch,
+      )).filter((candidate) =>
+        candidate.number === pullRequest.number
+        && candidate.headRefName === owned.branch
+        && candidate.baseRefName === owned.baseBranch
+      );
+      requireOwnedRecord(active, run.linearIssueId, ["pr_open"]);
+      if (beforeReady.length !== 1) {
+        throw new Error(`pull request #${pullRequest.number} disappeared or changed branches before ready`);
+      }
+      const readyCandidate = beforeReady[0]!;
+      if (readyCandidate.headRefOid !== result.commit) {
+        throw new Error(
+          `pull request #${pullRequest.number} head changed before ready: `
+          + `expected ${result.commit}, got ${readyCandidate.headRefOid}`,
+        );
+      }
+      if (readyCandidate.state !== "OPEN") {
+        throw new Error(`pull request #${pullRequest.number} is not OPEN before ready`);
+      }
+      if (readyCandidate.isDraft) {
+        requireOwnedRecord(active, run.linearIssueId, ["pr_open"]);
+        await readyPullRequest(dependencies.repoRoot, pullRequest.number, result.commit);
+        requireOwnedRecord(active, run.linearIssueId, ["pr_open"]);
+      }
+      dependencies.store.transition(run.linearIssueId, ["pr_open"], "pr_open", {
+        lastError: null,
+      });
     } catch (error) {
+      if (error instanceof OmpNotQuiescedError) active.quiescenceError = error;
+      if (error instanceof OperationOwnershipLostError || active.stopped) return;
       const failure = error instanceof Error ? error : new Error(String(error));
-      const recovery = {
-        classification: "PR_RECOVERY_REQUIRED",
-        summary: `Draft PR #${pullRequest.number} requires explicit continuation: ${failure.message}`,
-        evidence: [{
-          path: `github:pr/${pullRequest.number}`,
-          line: 1,
-          detail: failure.message,
-        }],
-        specPaths: [],
-        assumptions: [],
+      const safeFailure = safeErrorMessage(failure);
+      const recovery: PrPendingEvidence = {
+        ...pending,
+        summary: pullRequestNumber
+          ? `Draft PR #${pullRequestNumber} requires explicit continuation.`
+          : "Pull request creation requires explicit continuation.",
+        error: safeFailure,
       };
-      const current = dependencies.store.getByIssueId(owned.linearIssueId);
-      if (current?.state === "pr_open" && current.prNumber === pullRequest.number) {
-        dependencies.store.transition(owned.linearIssueId, ["pr_open"], "waiting_for_agent", {
+      const current = dependencies.store.getByIssueId(run.linearIssueId);
+      if (
+        current?.linearSessionId === run.linearSessionId
+        && (current.state === "running" || current.state === "pr_open")
+      ) {
+        dependencies.store.transition(run.linearIssueId, [current.state], "failed", {
           lastError: compactEvidence(recovery),
         });
-        await dependencies.createAgentActivity(owned.linearSessionId, {
+        await dependencies.createAgentActivity(current.linearSessionId, {
           type: "elicitation",
-          body: elicitationBody(recovery),
+          body: `${recovery.summary}\n\n${safeFailure}`.slice(0, MAX_LINEAR_BODY_CHARS),
         });
       }
     }
@@ -824,33 +1319,53 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
   async function failImplementation(
     run: RunRecord,
     result: OmpImplementationResult,
-    classification: string,
+    verificationCommands: string[],
+    failureKind: string,
     detail: string,
+    active: ActiveRun,
   ): Promise<void> {
+    const safeDetail = safeErrorMessage(detail);
+    requireOwnedRecord(active, run.linearIssueId, ["running"]);
     dependencies.store.transition(run.linearIssueId, ["running"], "failed", {
-      lastError: compactEvidence({ classification, detail, result }),
+      lastError: compactEvidence({
+        classification: "IMPLEMENTATION_FAILED",
+        phase: "implementation",
+        failureKind,
+        summary: safeDetail,
+        detail: safeDetail,
+        evidence: [{ path: `linear:${run.issueIdentifier}`, line: 1, detail: safeDetail }],
+        specPaths: [],
+        assumptions: [],
+        result,
+        verificationCommands,
+        error: safeDetail,
+      } satisfies ImplementationFailureEvidence & { failureKind: string }),
     });
-    await dependencies.createAgentActivity(run.linearSessionId, {
+    const owner = dependencies.store.getByIssueId(run.linearIssueId);
+    if (!owner || owner.linearSessionId !== run.linearSessionId || owner.state !== "failed") return;
+    await dependencies.createAgentActivity(owner.linearSessionId, {
       type: "error",
-      body: detail.slice(0, MAX_LINEAR_BODY_CHARS),
+      body: safeDetail.slice(0, MAX_LINEAR_BODY_CHARS),
     });
-  }
 
+  }
   async function handleImplementationResult(
     run: RunRecord,
     result: OmpImplementationResult,
     issue: IssueExecutionContext,
+    verificationCommands: string[],
+    active: ActiveRun,
   ): Promise<void> {
-    const current = dependencies.store.getByIssueId(run.linearIssueId);
-    if (
-      !current
-      || current.state !== "running"
-      || current.linearSessionId !== run.linearSessionId
-    ) return;
+    const current = ownedRecord(active, run.linearIssueId, ["running"]);
+    if (!current) return;
 
     if (result.outcome === "WAITING_FOR_AGENT") {
       dependencies.store.transition(run.linearIssueId, ["running"], "waiting_for_agent", {
-        lastError: compactEvidence(result),
+        lastError: compactEvidence({
+          classification: "WAITING_FOR_AGENT",
+          result,
+          verificationCommands,
+        }),
       });
       await dependencies.createAgentActivity(run.linearSessionId, {
         type: "elicitation",
@@ -863,18 +1378,36 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
       await failImplementation(
         current,
         result,
+        verificationCommands,
         "FAILED",
         [result.summary, result.error].filter(Boolean).join("\n\n").slice(0, MAX_LINEAR_BODY_CHARS),
+        active,
       );
       return;
     }
 
+    const returnedCommands = result.verification.map(({ command }) => command);
+    if (
+      returnedCommands.length !== verificationCommands.length
+      || returnedCommands.some((command, index) => command !== verificationCommands[index])
+    ) {
+      await failImplementation(
+        current,
+        result,
+        verificationCommands,
+        "VERIFICATION_COMMAND_MISMATCH",
+        `IMPLEMENTED verification commands must exactly equal the ordered preflight commands. `
+        + `Expected ${JSON.stringify(verificationCommands)}, got ${JSON.stringify(returnedCommands)}.`,
+        active,
+      );
+      return;
+    }
     const failedVerification = result.verification.find((verification) => verification.exitCode !== 0);
     if (result.verification.length === 0 || failedVerification) {
       const detail = failedVerification
         ? `Verification failed: ${failedVerification.command} exited ${failedVerification.exitCode}. ${failedVerification.summary}`
         : "Verification failed: IMPLEMENTED returned no verification evidence.";
-      await failImplementation(current, result, "FAILED_VERIFICATION", detail);
+      await failImplementation(current, result, verificationCommands, "FAILED_VERIFICATION", detail, active);
       return;
     }
 
@@ -888,19 +1421,35 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
         current.baseSha,
         result.commit,
       );
+      requireOwnedRecord(active, run.linearIssueId, ["running"]);
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      await failImplementation(current, result, "INVALID_IMPLEMENTATION", detail);
+      if (error instanceof OperationOwnershipLostError || active.stopped) return;
+      const owned = ownedRecord(active, run.linearIssueId, ["running"]);
+      if (!owned) return;
+      const detail = safeErrorMessage(error);
+      await failImplementation(owned, result, verificationCommands, "INVALID_IMPLEMENTATION", detail, active);
       return;
     }
-
-    const validated = dependencies.store.getByIssueId(run.linearIssueId);
-    if (
-      !validated
-      || validated.state !== "running"
-      || validated.linearSessionId !== run.linearSessionId
-    ) return;
-    await (dependencies.onImplemented ?? handleImplementedPullRequest)(validated, result, issue);
+    const pending: PrPendingEvidence = {
+      classification: "PR_PENDING",
+      evidence: [{
+        path: `linear:${issue.identifier}`,
+        line: 1,
+        detail: "Implementation commit and canonical verification commands are retained for PR recovery.",
+      }],
+      implementation: result,
+      summary: "Validated implementation is pending GitHub pull request processing.",
+      verificationCommands,
+    };
+    const validated = dependencies.store.transition(run.linearIssueId, ["running"], "running", {
+      lastError: compactEvidence(pending),
+    });
+    requireOwnedRecord(active, run.linearIssueId, ["running"]);
+    if (dependencies.onImplemented) {
+      await dependencies.onImplemented(validated, result, issue);
+    } else {
+      await handleImplementedPullRequest(validated, result, issue, verificationCommands, active);
+    }
   }
 
 
@@ -908,14 +1457,11 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
     payload: AgentSessionWebhook,
     issue: IssueExecutionContext,
     run: RunRecord,
+    verificationCommands: string[],
+    active: ActiveRun,
   ): Promise<void> {
     const agentSessionId = run.linearSessionId;
-    const active: ActiveRun = {
-      agentSessionId,
-      lastStartedAtMs: performance.now(),
-      stopped: false,
-    };
-    activeRuns.set(issue.id, active);
+    active.worktreeReady = true;
 
     try {
       let nextPayload: AgentSessionWebhook | undefined = payload;
@@ -934,7 +1480,13 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
         }
         if (nextPayload.action === "prompted" && current.state === "waiting_for_agent") {
           const waitingError = current.lastError;
-          current = dependencies.store.transition(issue.id, ["waiting_for_agent"], "running", { lastError: null });
+          current = dependencies.store.transition(issue.id, ["waiting_for_agent"], "running", {
+            lastError: compactEvidence({
+              classification: "IMPLEMENTATION_PENDING",
+              summary: "Agent follow-up accepted; implementation is pending.",
+              verificationCommands,
+            }),
+          });
           if (current.linearSessionId !== deliverySessionId) {
             dependencies.store.transition(issue.id, ["running"], "waiting_for_agent", {
               lastError: waitingError,
@@ -946,7 +1498,10 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
             break;
           }
         }
-        if (current.state !== "running") {
+        if (
+          current.state !== "running"
+          || !ownedRecord(active, issue.id, ["running"])
+        ) {
           await dependencies.createAgentActivity(deliverySessionId, {
             type: "thought",
             body: `${issue.identifier} is now in state ${current.state}; no follow-up run was started.`,
@@ -954,39 +1509,99 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
           break;
         }
         const result = await dependencies.executeReadyIssue(nextPayload, current, {
+          signal: active.controller.signal,
+          verificationCommands,
           sessionId: current.ompSessionId ?? undefined,
           onSessionCreated: ({ sessionId }) => {
+            requireOwnedRecord(active, issue.id, ["running"]);
             dependencies.store.transition(issue.id, ["running"], "running", {
               ompSessionId: sessionId,
             });
           },
         });
-        if (!active.stopped) await handleImplementationResult(current, result, issue);
+        if (!active.stopped && ownedRecord(active, issue.id, ["running"])) {
+          await handleImplementationResult(current, result, issue, verificationCommands, active);
+        }
         nextPayload = active.pendingPayload;
       }
     } catch (error) {
-      if (active.stopped) return;
+      if (error instanceof OmpNotQuiescedError) active.quiescenceError = error;
+      if (active.stopped || error instanceof OperationOwnershipLostError) return;
       const failure = error instanceof Error ? error : new Error(String(error));
-      const current = dependencies.store.getByIssueId(issue.id);
-      if (current?.state === "running") {
-        dependencies.store.transition(issue.id, ["running"], "failed", {
-          lastError: compactEvidence({
-            classification: "FAILED",
-            summary: failure.message,
-            evidence: [],
-            specPaths: [],
-            assumptions: [],
-          }),
-        });
+      const detail = safeErrorMessage(failure);
+      const current = ownedRecord(active, issue.id, ["running"]);
+      const prPending = current ? readPrPending(current.lastError) : undefined;
+      if (current) {
+        if (prPending) {
+          requireOwnedRecord(active, issue.id, ["running"]);
+          dependencies.store.transition(issue.id, ["running"], "failed", {
+            lastError: compactEvidence({ ...prPending, error: detail }),
+          });
+        } else {
+          await failImplementation(
+            current,
+            {
+              outcome: "FAILED",
+              summary: detail,
+              verification: [],
+              changedFiles: [],
+              commit: null,
+              error: detail,
+            },
+            verificationCommands,
+            "EXECUTION_ERROR",
+            detail,
+            active,
+          );
+        }
       }
       await dependencies.createAgentActivity(current?.linearSessionId ?? agentSessionId, {
         type: "error",
-        body: crashActivityBody(failure, elapsedSince(active.lastStartedAtMs)),
+        body: crashActivityBody(new Error(detail), elapsedSince(active.lastStartedAtMs)),
       }).catch((activityError: Error) => {
         console.error("failed to create OMP crash activity", { message: activityError.message });
       });
+    }
+  }
+
+  async function resumePrPending(record: RunRecord): Promise<void> {
+    const current = dependencies.store.getByIssueId(record.linearIssueId);
+    if (
+      !current
+      || current.linearSessionId !== record.linearSessionId
+      || current.state !== "pr_open"
+    ) return;
+    const pending = readPrPending(current.lastError);
+    if (!pending) throw new Error("PR_PENDING recovery evidence is missing or invalid");
+    const existing = activeRuns.get(current.linearIssueId);
+    if (existing) {
+      await existing.quiesced;
+      return;
+    }
+    const active = beginActiveRun(current.linearIssueId, current.linearSessionId);
+    if (!active) return;
+    active.worktreeReady = true;
+    try {
+      const issue = await dependencies.getIssueExecutionContext(current.issueIdentifier);
+      requireOwnedRecord(active, current.linearIssueId, ["pr_open"]);
+      if (issue.state.type !== "started") {
+        throw new Error(`Cannot resume ${issue.identifier} PR processing while Linear is ${issue.state.name}`);
+      }
+      const recoveryFailure = await validateRecoveredRun(issue, current);
+      requireOwnedRecord(active, current.linearIssueId, ["pr_open"]);
+      if (recoveryFailure) throw new Error(recoveryFailure.summary);
+      await handleImplementedPullRequest(
+        current,
+        pending.implementation,
+        issue,
+        pending.verificationCommands,
+        active,
+      );
     } finally {
-      if (activeRuns.get(issue.id) === active) activeRuns.delete(issue.id);
+      active.resolveQuiesced();
+      if (activeRuns.get(current.linearIssueId)?.ownerToken === active.ownerToken) {
+        activeRuns.delete(current.linearIssueId);
+      }
     }
   }
 
@@ -998,21 +1613,22 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
     }
 
     const ownedRun = dependencies.store.getBySessionId(agentSessionId);
-    const active = ownedRun ? activeRuns.get(ownedRun.linearIssueId) : undefined;
+    const candidateActive = ownedRun ? activeRuns.get(ownedRun.linearIssueId) : undefined;
+    const ownedActive = candidateActive?.agentSessionId === agentSessionId ? candidateActive : undefined;
 
     if (isStopPayload(payload)) {
       const aborted = ownedRun
-        ? await stopOwnedRun(active, ownedRun)
+        ? await stopOwnedRun(ownedActive, ownedRun)
         : await abortSession(agentSessionId);
       await dependencies.createAgentActivity(agentSessionId, {
         type: "error",
-        body: stopActivityBody(aborted, elapsedSince(active?.lastStartedAtMs)),
+        body: stopActivityBody(aborted, elapsedSince(ownedActive?.lastStartedAtMs)),
       });
       return;
     }
 
-    if (payload.action === "prompted" && active) {
-      await queueActiveFollowUp(active, payload, agentSessionId);
+    if (payload.action === "prompted" && ownedActive) {
+      await queueActiveFollowUp(ownedActive, payload, agentSessionId);
       return;
     }
 
@@ -1045,17 +1661,34 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
       });
       return;
     }
-    const recoveredActive = activeRuns.get(issue.id);
-    if (payload.action === "prompted" && recoveredActive) {
-      await queueActiveFollowUp(recoveredActive, payload, agentSessionId);
-      return;
+    const existingActive = activeRuns.get(issue.id);
+    if (existingActive) {
+      if (existingActive.agentSessionId === agentSessionId) {
+        if (payload.action === "prompted") {
+          await queueActiveFollowUp(existingActive, payload, agentSessionId);
+        }
+        return;
+      }
+      await existingActive.quiesced;
+      if (existingActive.quiescenceError) throw existingActive.quiescenceError;
+      const recovered = dependencies.store.getByIssueId(issue.id);
+      if (recovered?.linearSessionId !== agentSessionId) {
+        await dependencies.createAgentActivity(agentSessionId, {
+          type: "thought",
+          body: `${issue.identifier} recovery ownership changed; no follow-up run was started.`,
+        });
+        return;
+      }
     }
+    const active = beginActiveRun(issue.id, agentSessionId);
+    if (!active) return;
 
     let run = claim.record;
     let worktreePath: string | undefined;
     let reuseWorktree = false;
     try {
       if (payload.action === "prompted" && run.state === "waiting_for_agent") {
+        const prPending = readPrPending(run.lastError);
         const recoveryFailure = issue.state.type === "started"
           ? await validateRecoveredRun(issue, run)
           : preflightFinding(
@@ -1064,23 +1697,8 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
             `Cannot resume ${issue.identifier} while Linear is ${issue.state.name}.`,
             `Expected a started Linear state; found ${issue.state.name} (${issue.state.type})`,
           );
-        const recoveryOwner = dependencies.store.getByIssueId(issue.id);
-        if (
-          !recoveryOwner
-          || recoveryOwner.linearSessionId !== agentSessionId
-          || recoveryOwner.state !== "waiting_for_agent"
-        ) {
-          const resumedActive = activeRuns.get(issue.id);
-          if (resumedActive) {
-            await queueActiveFollowUp(resumedActive, payload, agentSessionId);
-          } else {
-            await dependencies.createAgentActivity(agentSessionId, {
-              type: "thought",
-              body: `${issue.identifier} recovery ownership changed before execution could resume.`,
-            });
-          }
-          return;
-        }
+        const recoveryOwner = ownedRecord(active, issue.id, ["waiting_for_agent"]);
+        if (!recoveryOwner) return;
         if (recoveryFailure) {
           dependencies.store.transition(issue.id, ["waiting_for_agent"], "failed", {
             lastError: compactEvidence(recoveryFailure),
@@ -1091,39 +1709,101 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
           });
           return;
         }
-        const waitingError = recoveryOwner.lastError;
-        run = dependencies.store.transition(issue.id, ["waiting_for_agent"], "running", { lastError: null });
-        if (run.linearSessionId !== agentSessionId) {
-          dependencies.store.transition(issue.id, ["running"], "waiting_for_agent", {
-            lastError: waitingError,
-          });
-          await dependencies.createAgentActivity(agentSessionId, {
-            type: "thought",
-            body: `${issue.identifier} recovery ownership changed before execution could resume.`,
-          });
-          return;
+        const verificationCommands = prPending?.verificationCommands
+          ?? readVerificationCommands(recoveryOwner.lastError)
+          ?? (() => {
+            const gate = dependencies.evaluateCheapIssueGates(issue);
+            return gate.ok ? extractVerificationCommands(gate.task.verification) : [];
+          })();
+        if (verificationCommands.length === 0) {
+          throw new Error("Cannot resume without the canonical preflight verification commands");
         }
-        await executeImplementation(payload, issue, run);
+        run = dependencies.store.transition(issue.id, ["waiting_for_agent"], "running", {
+          lastError: prPending
+            ? compactEvidence(prPending)
+            : compactEvidence({
+              classification: "IMPLEMENTATION_PENDING",
+              summary: "Agent follow-up accepted; implementation is pending.",
+              verificationCommands,
+            }),
+        });
+        requireOwnedRecord(active, issue.id, ["running"]);
+        active.worktreeReady = true;
+        if (prPending) {
+          await handleImplementedPullRequest(
+            run,
+            prPending.implementation,
+            issue,
+            verificationCommands,
+            active,
+          );
+        } else {
+          await executeImplementation(payload, issue, run, verificationCommands, active);
+        }
         return;
       }
 
-      if (payload.action === "prompted" && (run.state === "blocked" || run.state === "failed")) {
-        const recoveryFailure = await validateRecoveredRun(issue, run);
-        const recoveryOwner = dependencies.store.getByIssueId(issue.id);
-        if (
-          !recoveryOwner
-          || recoveryOwner.linearSessionId !== agentSessionId
-          || recoveryOwner.state !== run.state
-        ) {
+      const implementationFailure = run.state === "failed"
+        ? readImplementationFailure(run.lastError)
+        : undefined;
+      if (payload.action === "prompted" && implementationFailure) {
+        const recoveryFailure = issue.state.type === "started"
+          ? await validateRecoveredRun(issue, run)
+          : preflightFinding(
+            issue,
+            "BLOCKED",
+            `Cannot resume ${issue.identifier} while Linear is ${issue.state.name}.`,
+            `Expected a started Linear state; found ${issue.state.name} (${issue.state.type})`,
+          );
+        const recoveryOwner = ownedRecord(active, issue.id, ["failed"]);
+        if (!recoveryOwner) return;
+        if (recoveryFailure) {
+          dependencies.store.transition(issue.id, ["failed"], "failed", {
+            lastError: compactEvidence({
+              ...implementationFailure,
+              recovery: recoveryFailure,
+            }),
+          });
           await dependencies.createAgentActivity(agentSessionId, {
-            type: "thought",
-            body: `${issue.identifier} recovery ownership changed before execution could resume.`,
+            type: "error",
+            body: elicitationBody(recoveryFailure),
           });
           return;
         }
-        run = recoveryOwner;
+        run = dependencies.store.transition(issue.id, ["failed"], "running", {
+          lastError: compactEvidence({
+            classification: "IMPLEMENTATION_PENDING",
+            phase: "implementation",
+            summary: "Agent follow-up accepted; implementation is pending.",
+            verificationCommands: implementationFailure.verificationCommands,
+          }),
+        });
+        requireOwnedRecord(active, issue.id, ["running"]);
+        active.worktreeReady = true;
+        await executeImplementation(
+          payload,
+          issue,
+          run,
+          implementationFailure.verificationCommands,
+          active,
+        );
+        return;
+      }
+
+      const failedPrPending = run.state === "failed" ? readPrPending(run.lastError) : undefined;
+      if (payload.action === "prompted" && failedPrPending) {
+        const recoveryFailure = issue.state.type === "started"
+          ? await validateRecoveredRun(issue, run)
+          : preflightFinding(
+            issue,
+            "BLOCKED",
+            `Cannot resume ${issue.identifier} while Linear is ${issue.state.name}.`,
+            `Expected a started Linear state; found ${issue.state.name} (${issue.state.type})`,
+          );
+        const recoveryOwner = ownedRecord(active, issue.id, ["failed"]);
+        if (!recoveryOwner) return;
         if (recoveryFailure) {
-          dependencies.store.transition(issue.id, [run.state], "failed", {
+          dependencies.store.transition(issue.id, ["failed"], "failed", {
             lastError: compactEvidence(recoveryFailure),
           });
           await dependencies.createAgentActivity(agentSessionId, {
@@ -1132,54 +1812,177 @@ export function createDispatcher(dependencies: DispatcherDependencies): Dispatch
           });
           return;
         }
-        const recoveredState = run.state;
-        const recoveryError = run.lastError;
-        try {
-          run = dependencies.store.transition(issue.id, [recoveredState], "preflight", { lastError: null });
-        } catch (error) {
-          const current = dependencies.store.getByIssueId(issue.id);
-          if (current && current.state !== recoveredState) {
-            await dependencies.createAgentActivity(agentSessionId, {
-              type: "thought",
-              body: `${issue.identifier} recovery is already continuing in state ${current.state}.`,
-            });
-            return;
+        run = dependencies.store.transition(issue.id, ["failed"], "running", {
+          lastError: compactEvidence(failedPrPending),
+        });
+        requireOwnedRecord(active, issue.id, ["running"]);
+        active.worktreeReady = true;
+        await handleImplementedPullRequest(
+          run,
+          failedPrPending.implementation,
+          issue,
+          failedPrPending.verificationCommands,
+          active,
+        );
+        return;
+      }
+
+      if (payload.action === "prompted" && (run.state === "blocked" || run.state === "failed")) {
+        const preflightFailure = readPreflightFailure(run.lastError);
+        let recoveryFailure: PreflightResult | undefined;
+        const recoveryState = run.state;
+        const shouldInspectWorktree = Boolean(run.baseSha)
+          && !(preflightFailure && ["repository", "fetch"].includes(preflightFailure.stage));
+        if (shouldInspectWorktree) {
+          active.preflightStage = "repository";
+          const repository = await dependencies.validateRepository(dependencies.repoRoot);
+          const repositoryUrl = canonicalRepositoryIdentity(repository.remoteUrl);
+          active.preflightRepo = repositoryUrl;
+          requireOwnedRecord(active, issue.id, [recoveryState]);
+          const storedRepo = canonicalRepositoryIdentity(run.repo);
+          if (storedRepo !== repositoryUrl) {
+            throw new Error(`Stored repository ${storedRepo} does not match ${repositoryUrl}`);
           }
-          throw error;
+          if (run.repo !== repositoryUrl) {
+            requireOwnedRecord(active, issue.id, [recoveryState]);
+            run = dependencies.store.transition(issue.id, [recoveryState], recoveryState, {
+              repo: repositoryUrl,
+            });
+          }
+          active.preflightStage = "validation";
+          try {
+            await inspectStoredWorktree(repository.root, run.worktree);
+            active.preflightWorktreePath = run.worktree;
+            active.worktreeReady = true;
+          } catch {
+            try {
+              active.preflightStage = "worktree";
+              worktreePath = await restoreWorktree({
+                repoRoot: repository.root,
+                worktreeRoot: dependencies.worktreeRoot,
+                issueIdentifier: issue.identifier,
+                branch: run.branch,
+                baseSha: run.baseSha!,
+              });
+              requireOwnedRecord(active, issue.id, [recoveryState]);
+              run = dependencies.store.transition(issue.id, [recoveryState], recoveryState, {
+                worktree: worktreePath,
+              });
+              active.preflightWorktreePath = worktreePath;
+              active.worktreeReady = true;
+            } catch (error) {
+              if (preflightFailure) {
+                worktreePath = undefined;
+                reuseWorktree = false;
+                active.preflightStage = "worktree";
+              } else {
+                recoveryFailure = preflightFinding(
+                  issue,
+                  "BLOCKED",
+                  `Cannot safely restore ${issue.identifier}'s preflight worktree.`,
+                  safeErrorMessage(error),
+                );
+              }
+            }
+          }
+          worktreePath = recoveryFailure || !active.worktreeReady ? undefined : run.worktree;
+          reuseWorktree = Boolean(worktreePath);
         }
-        if (run.linearSessionId !== agentSessionId) {
-          dependencies.store.transition(issue.id, ["preflight"], recoveredState, {
-            lastError: recoveryError,
-          });
-          await dependencies.createAgentActivity(agentSessionId, {
-            type: "thought",
-            body: `${issue.identifier} recovery ownership changed before preflight could resume.`,
-          });
+        if (
+          !recoveryFailure
+          && run.baseSha
+          && active.worktreeReady
+          && !(preflightFailure && ["repository", "fetch"].includes(preflightFailure.stage))
+        ) {
+          recoveryFailure = await validateRecoveredRun(issue, run);
+        }
+        const recoveryOwner = ownedRecord(active, issue.id, [run.state]);
+        if (!recoveryOwner) return;
+        run = recoveryOwner;
+        if (recoveryFailure) {
+          if (preflightFailure) {
+            const detail = recoveryFailure.evidence.map(({ detail }) => detail).join("; ");
+            await recordPreflightFailure(run, new Error(detail), "validation", {
+              repo: active.preflightRepo ?? run.repo,
+              baseSha: run.baseSha,
+              worktree: run.worktree,
+            });
+          } else {
+            dependencies.store.transition(issue.id, [run.state], "failed", {
+              lastError: compactEvidence(recoveryFailure),
+            });
+            await dependencies.createAgentActivity(agentSessionId, {
+              type: "error",
+              body: elicitationBody(recoveryFailure),
+            });
+          }
           return;
         }
-        worktreePath = run.worktree;
-        reuseWorktree = true;
+        const recoveredState = run.state;
+        const recoveryError = run.lastError;
+        run = dependencies.store.transition(issue.id, [recoveredState], "preflight", { lastError: null });
+        if (!ownedRecord(active, issue.id, ["preflight"])) {
+          const current = dependencies.store.getByIssueId(issue.id);
+          if (current?.state === "preflight" && current.linearSessionId === agentSessionId) {
+            dependencies.store.transition(issue.id, ["preflight"], recoveredState, {
+              lastError: recoveryError,
+            });
+          }
+          return;
+        }
+        if (
+          run.baseSha === null
+          || (preflightFailure && ["repository", "fetch"].includes(preflightFailure.stage))
+        ) {
+          worktreePath = undefined;
+          reuseWorktree = false;
+        } else if (!reuseWorktree && !preflightFailure) {
+          worktreePath = run.worktree;
+          reuseWorktree = true;
+          active.preflightWorktreePath = run.worktree;
+          active.worktreeReady = true;
+        }
       } else {
         if (!claim.claimed) {
           await reconcileExisting(issue, agentSessionId, run);
           return;
         }
+        requireOwnedRecord(active, issue.id, ["queued"]);
         run = dependencies.store.transition(issue.id, ["queued"], "preflight");
       }
 
-      await continuePreflight(payload, issue, run, worktreePath, reuseWorktree);
+      requireOwnedRecord(active, issue.id, ["preflight"]);
+      await continuePreflight(payload, issue, run, active, worktreePath, reuseWorktree);
     } catch (error) {
-      await recordPreflightFailure(run, error);
+      if (error instanceof OmpPreflightNotQuiescedError) active.quiescenceError = error;
+      if (!(error instanceof OperationOwnershipLostError) && !active.stopped) {
+        await recordPreflightFailure(run, error, active.preflightStage, {
+          repo: active.preflightRepo,
+          baseSha: active.preflightBaseSha,
+          worktree: active.preflightWorktreePath,
+          verificationCommands: active.preflightVerificationCommands,
+        });
+      }
+    } finally {
+      try {
+        await finishLatePreflightCleanup(active, issue.id);
+      } finally {
+        active.resolveQuiesced();
+        if (activeRuns.get(issue.id)?.ownerToken === active.ownerToken) activeRuns.delete(issue.id);
+      }
     }
   }
 
-  return { handleAgentSessionWebhook, resumePreflightRun };
+  return { abortRunByIssue, handleAgentSessionWebhook, resumePrPending, resumePreflightRun };
 }
 
 async function executeProductionIssue(
   payload: AgentSessionWebhook,
   run: RunRecord,
-  options: Pick<RunOmpImplementationOptions, "sessionId" | "onSessionCreated">,
+  options: Pick<
+    RunOmpImplementationOptions,
+    "sessionId" | "onSessionCreated" | "signal" | "verificationCommands"
+  >,
 ): Promise<OmpImplementationResult> {
   const agentSessionId = run.linearSessionId;
   console.log("OMP run started", { agentSessionId, issueId: run.linearIssueId });
@@ -1225,6 +2028,14 @@ function getProductionDispatcher(): Dispatcher {
     executeReadyIssue: executeProductionIssue,
   });
   return productionDispatcher;
+}
+
+export async function abortRunByIssue(issueId: string): Promise<void> {
+  await getProductionDispatcher().abortRunByIssue(issueId);
+}
+
+export async function resumePrPending(record: RunRecord): Promise<void> {
+  await getProductionDispatcher().resumePrPending(record);
 }
 
 export async function resumePreflightRun(record: RunRecord): Promise<void> {

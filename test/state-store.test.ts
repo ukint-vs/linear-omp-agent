@@ -134,6 +134,73 @@ test("rejects stale transitions without mutating the row", () => {
   assert.equal(store.getByIssueId(input.linearIssueId)?.state, "queued");
 });
 
+test("atomically claims and releases a last-error continuation marker", () => {
+  const { store } = createStore();
+  const input = claimInput();
+  store.claimRun(input);
+
+  const claimed = store.compareAndSetLastError(input.linearIssueId, "queued", null, "claimed");
+  assert.equal(claimed?.lastError, "claimed");
+  assert.equal(store.compareAndSetLastError(input.linearIssueId, "queued", null, "second"), undefined);
+  assert.equal(store.getByIssueId(input.linearIssueId)?.lastError, "claimed");
+
+  const restored = store.compareAndSetLastError(input.linearIssueId, "queued", "claimed", null);
+  assert.equal(restored?.lastError, null);
+  assert.equal(store.compareAndSetLastError(input.linearIssueId, "running", null, "wrong-state"), undefined);
+});
+
+test("returns the CAS row when another connection immediately advances it", () => {
+  const { store, databasePath } = createStore();
+  const competingStore = openBridgeStore(databasePath);
+  stores.push(competingStore);
+  const input = claimInput();
+  store.claimRun(input);
+
+  type Statement = {
+    get(...args: unknown[]): unknown;
+    run(...args: unknown[]): unknown;
+  };
+  type Query = (this: Database, sql: string) => Statement;
+  const prototype = Database.prototype as unknown as { query: Query };
+  const originalQuery = prototype.query;
+  let armed = true;
+  let competingTransitionRan = false;
+  prototype.query = function (sql) {
+    const statement = originalQuery.call(this, sql);
+    if (!armed || !sql.startsWith("UPDATE runs SET ") || !sql.includes(" WHERE linear_issue_id = ? AND state IN (")) {
+      return statement;
+    }
+
+    const method = /\bRETURNING\b/i.test(sql) ? "get" : "run";
+    const execute = statement[method].bind(statement);
+    return new Proxy(statement, {
+      get(target, property) {
+        if (property === method) {
+          return (...args: unknown[]) => {
+            const result = execute(...args);
+            armed = false;
+            competingTransitionRan = true;
+            competingStore.transition(input.linearIssueId, ["running"], "completed");
+            return result;
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+
+  try {
+    const returned = store.transition(input.linearIssueId, ["queued"], "running", { baseSha: "implementation-sha" });
+    assert.equal(competingTransitionRan, true);
+    assert.equal(returned.state, "running");
+    assert.equal(returned.baseSha, "implementation-sha");
+    assert.equal(competingStore.getByIssueId(input.linearIssueId)?.state, "completed");
+  } finally {
+    prototype.query = originalQuery;
+  }
+});
+
 test("is idempotent per session and enforces one owner per issue and session", () => {
   const { store } = createStore();
   const input = claimInput();

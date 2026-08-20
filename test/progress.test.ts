@@ -371,6 +371,38 @@ test("action sends a redacted truncated action activity", async () => {
   assert.equal(sent[0].parameter.length, 220);
 });
 
+test("action redacts its label before deduplication", async () => {
+  const { ProgressReporter } = await progressModule();
+  const { sent, send } = sentCollector();
+  const reporter = new ProgressReporter({ agentSessionId: "session", debounceMs: 1, send });
+
+  reporter.action("Deploy TOKEN=first-secret", "release");
+  await reporter.flush();
+  reporter.action("Deploy TOKEN=second-secret", "release");
+  await reporter.flush();
+
+  assert.deepEqual(sent, [{
+    type: "action",
+    action: "Deploy TOKEN=[redacted]",
+    parameter: "release",
+  }]);
+});
+
+test("action truncates an oversized label without changing activity type", async () => {
+  const { ProgressReporter } = await progressModule();
+  const { sent, send } = sentCollector();
+  const reporter = new ProgressReporter({ agentSessionId: "session", debounceMs: 1, send });
+
+  reporter.action("x".repeat(300), "release");
+  await reporter.flush();
+
+  assert.equal(sent[0]?.type, "action");
+  if (sent[0]?.type !== "action") return;
+  assert.equal(sent[0].action.length, 220);
+  assert.equal(sent[0].action.endsWith("…"), true);
+  assert.equal(sent[0].parameter, "release");
+});
+
 test("heartbeat sends after quiet interval and skips when pending exists", async () => {
   const { ProgressReporter } = await progressModule();
   const { sent, send } = sentCollector();

@@ -1,9 +1,11 @@
 import { mkdir, realpath, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent";
 import { config } from "../config.js";
-import { resumePreflightRun } from "../execution/dispatcher.js";
+import { abortRunByIssue, resumePreflightRun, resumePrPending } from "../execution/dispatcher.js";
 import {
+  canonicalRepositoryUrl,
   getPullRequest,
   inspectWorktree,
   removeCleanWorktree,
@@ -34,8 +36,10 @@ export type LifecycleDependencies = {
     worktree: string,
     sessionDir: string,
   ): Promise<string>;
+  abortRunByIssue: typeof abortRunByIssue;
   createAgentActivity: typeof createAgentActivity;
   resumePreflightRun(run: RunRecord): Promise<void>;
+  resumePrPending: typeof resumePrPending;
 };
 
 export type Lifecycle = {
@@ -48,6 +52,9 @@ type RecoveryResult = {
   classification: string;
   summary: string;
   evidence: Evidence[];
+  delivery?: "pending" | "claimed" | "delivered";
+  claimId?: string;
+  retryable?: RecoveryResult;
 };
 type TerminalState = "cancelled" | "completed";
 type CleanupPending = RecoveryResult & {
@@ -63,6 +70,13 @@ class ArtifactError extends Error {
   }
 }
 
+class RetryableArtifactError extends Error {
+  constructor(readonly evidence: Evidence[]) {
+    super(evidence.map(({ detail }) => detail).join("; "));
+    this.name = "RetryableArtifactError";
+  }
+}
+
 const compact = (value: unknown): string => JSON.stringify(value);
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const prState = (pr: PullRequest): string => pr.state.toUpperCase();
@@ -75,6 +89,45 @@ const isReview = (issue: IssueExecutionContext): boolean =>
   issue.state.type === "started" && /(^|\s)review($|\s)/i.test(issue.state.name);
 const isInProgress = (issue: IssueExecutionContext): boolean =>
   issue.state.type === "started" && /^in progress$/i.test(issue.state.name.trim());
+
+function statusCode(error: unknown): number | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const value = error as { status?: unknown; statusCode?: unknown; response?: { status?: unknown } };
+  for (const candidate of [value.status, value.statusCode, value.response?.status]) {
+    if (typeof candidate === "number") return candidate;
+  }
+  return undefined;
+}
+
+function isRetryableExternalError(error: unknown): boolean {
+  const text = message(error);
+  const status = statusCode(error);
+  if (status === 401 || status === 403 || status === 429 || (status !== undefined && status >= 500)) return true;
+  return /(rate limit|too many requests|network|timed out|timeout|connection|socket|reset|econn|enotfound|etimedout|eai_again|dns|tls|fetch failed|unavailable|unauthori[sz]|forbidden|permission denied|authentication|credentials|token|logged in|login|server error|internal server|bad gateway|gateway timeout|\b(?:401|403|429|5\d\d)\b)/i.test(text);
+}
+
+function isPermanentPullRequestError(error: unknown): boolean {
+  const text = message(error);
+  if (isRetryableExternalError(error)) return false;
+  const status = statusCode(error);
+  if (status === 404) return true;
+  return /(pull request.*(?:not found|does not exist)|(?:not found|does not exist).*pull request|could not resolve .*pull\s*request|no pull request|repository\s+mismatch|wrong repository|different repository|\b404\b|\bnot found\b)/i.test(text);
+}
+
+function isInvalidWorktreeError(error: unknown): boolean {
+  return /(does not recognize worktree|worktree.*(?:not registered|unregistered|metadata|register)|not a (?:git )?worktree|top level mismatch)/i.test(message(error));
+}
+
+function repositoryFromPullRequestUrl(url: string): string | undefined {
+  try {
+    const parsed = new URL(url);
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts.length < 3 || parts[2] !== "pull") return undefined;
+    return canonicalRepositoryUrl(`${parsed.protocol}//${parsed.host}/${parts[0]}/${parts[1]}`);
+  } catch {
+    return undefined;
+  }
+}
 
 function result(classification: string, summary: string, evidence: Evidence[]): RecoveryResult {
   return { classification, summary, evidence };
@@ -128,6 +181,7 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
     options: { requireWorktree?: boolean; requireOmpSession?: boolean; requirePr?: boolean } = {},
   ): Promise<PullRequest | undefined> {
     const evidence: Evidence[] = [];
+    const retryableEvidence: Evidence[] = [];
     const shouldInspectWorktree = options.requireWorktree || run.baseSha !== null;
 
     if (options.requireOmpSession) {
@@ -180,10 +234,26 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
           });
         }
       } catch (error) {
-        evidence.push({
+        let missing = false;
+        let exists = false;
+        try {
+          await stat(run.worktree);
+          exists = true;
+        } catch (statError) {
+          missing = statError instanceof Error && "code" in statError && statError.code === "ENOENT";
+          if (!missing && !isInvalidWorktreeError(error)) {
+            retryableEvidence.push({
+              path: run.worktree || `bridge:${run.linearIssueId}`,
+              line: 1,
+              detail: `worktree availability could not be confirmed: ${message(statError)}`,
+            });
+          }
+        }
+        const permanent = missing || exists || isInvalidWorktreeError(error);
+        (permanent ? evidence : retryableEvidence).push({
           path: run.worktree || `bridge:${run.linearIssueId}`,
           line: 1,
-          detail: `worktree inspection failed: ${message(error)}`,
+          detail: missing ? "stored worktree does not exist" : `worktree inspection failed: ${message(error)}`,
         });
       }
     }
@@ -199,44 +269,110 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
       } else {
         try {
           pullRequest = await dependencies.getPullRequest(dependencies.repoRoot, run.prNumber);
-          if (pullRequest.number !== run.prNumber) {
+          if (!pullRequest) {
             evidence.push({
               path: `github:pr/${run.prNumber}`,
               line: 1,
-              detail: `pull request number mismatch: expected ${run.prNumber}, found ${pullRequest.number}`,
+              detail: `stored pull request #${run.prNumber} was not found`,
             });
-          }
-          if (pullRequest.headRefName !== run.branch) {
-            evidence.push({
-              path: `github:pr/${run.prNumber}`,
-              line: 1,
-              detail: `pull request head mismatch: expected ${run.branch}, found ${pullRequest.headRefName}`,
-            });
-          }
-          if (pullRequest.baseRefName !== run.baseBranch) {
-            evidence.push({
-              path: `github:pr/${run.prNumber}`,
-              line: 1,
-              detail: `pull request base mismatch: expected ${run.baseBranch}, found ${pullRequest.baseRefName}`,
-            });
+          } else {
+            if (pullRequest.number !== run.prNumber) {
+              evidence.push({
+                path: `github:pr/${run.prNumber}`,
+                line: 1,
+                detail: `pull request number mismatch: expected ${run.prNumber}, found ${pullRequest.number}`,
+              });
+            }
+            if (pullRequest.headRefName !== run.branch) {
+              evidence.push({
+                path: `github:pr/${run.prNumber}`,
+                line: 1,
+                detail: `pull request head mismatch: expected ${run.branch}, found ${pullRequest.headRefName}`,
+              });
+            }
+            if (pullRequest.baseRefName !== run.baseBranch) {
+              evidence.push({
+                path: `github:pr/${run.prNumber}`,
+                line: 1,
+                detail: `pull request base mismatch: expected ${run.baseBranch}, found ${pullRequest.baseRefName}`,
+              });
+            }
+            let expectedRepository: string | undefined;
+            try {
+              expectedRepository = canonicalRepositoryUrl(run.repo);
+            } catch {
+              // Invalid stored repository metadata is handled as permanent evidence below.
+            }
+            const actualRepository = repositoryFromPullRequestUrl(pullRequest.url);
+            if (!expectedRepository || !actualRepository || expectedRepository !== actualRepository) {
+              evidence.push({
+                path: `github:pr/${run.prNumber}`,
+                line: 1,
+                detail: `pull request repository mismatch: expected ${expectedRepository ?? run.repo}, found ${actualRepository ?? pullRequest.url}`,
+              });
+            }
           }
         } catch (error) {
-          evidence.push({
-            path: `github:pr/${run.prNumber}`,
+          const target = `github:pr/${run.prNumber}`;
+          const detail = `GitHub pull request inspection failed: ${message(error)}`;
+          (isPermanentPullRequestError(error) ? evidence : retryableEvidence).push({
+            path: target,
             line: 1,
-            detail: `pull request inspection failed: ${message(error)}`,
+            detail,
           });
         }
       }
     }
 
     if (evidence.length > 0) throw new ArtifactError(evidence);
+    if (retryableEvidence.length > 0) throw new RetryableArtifactError(retryableEvidence);
     return pullRequest;
   }
 
   function markFailed(run: RunRecord, summary: string, evidence: Evidence[]): void {
     dependencies.store.transition(run.linearIssueId, [run.state], "failed", {
       lastError: compact(result("RECONCILIATION_FAILED", summary, evidence)),
+    });
+  }
+
+  function parseRecovery(run: RunRecord): RecoveryResult | undefined {
+    if (!run.lastError) return undefined;
+    try {
+      const value = JSON.parse(run.lastError) as Partial<RecoveryResult> & {
+        implementation?: { outcome?: unknown };
+        verificationCommands?: unknown;
+      };
+      if (
+        value.classification === "PR_PENDING"
+        && typeof value.summary === "string"
+        && value.implementation?.outcome === "IMPLEMENTED"
+        && Array.isArray(value.verificationCommands)
+        && value.verificationCommands.every((command) => typeof command === "string")
+      ) {
+        return { ...value, evidence: Array.isArray(value.evidence) ? value.evidence : [] } as RecoveryResult;
+      }
+      if (
+        typeof value.classification === "string"
+        && typeof value.summary === "string"
+        && Array.isArray(value.evidence)
+      ) return value as RecoveryResult;
+    } catch {
+      // Invalid historical evidence is replaced only when a new recovery event is recorded.
+    }
+    return undefined;
+  }
+
+  function recordRetryable(run: RunRecord, summary: string, evidence: Evidence[]): RunRecord {
+    const retryable = result("RECONCILIATION_RETRYABLE", summary, evidence);
+    const recovery = parseRecovery(run);
+    const durable = recovery
+      && recovery.classification !== "RECONCILIATION_RETRYABLE"
+      && recovery.classification !== "CLEANUP_PENDING"
+      && (run.state === "waiting_for_agent" || recovery.classification === "PR_PENDING")
+      ? { ...recovery, retryable }
+      : retryable;
+    return dependencies.store.transition(run.linearIssueId, [run.state], run.state, {
+      lastError: compact(durable),
     });
   }
 
@@ -259,11 +395,69 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
     return undefined;
   }
 
-  async function requestContinuation(run: RunRecord, summary: string): Promise<void> {
-    await dependencies.createAgentActivity(run.linearSessionId, {
-      type: "elicitation",
-      body: summary,
-    });
+  async function requestContinuation(run: RunRecord, recovery: RecoveryResult): Promise<void> {
+    const { retryable: _retryable, claimId: _claimId, ...withoutRetryable } = recovery;
+    const pending = { ...withoutRetryable, delivery: "pending" as const };
+    const claimed = { ...withoutRetryable, delivery: "claimed" as const, claimId: randomUUID() };
+    const claimedRun = dependencies.store.compareAndSetLastError(
+      run.linearIssueId,
+      run.state,
+      run.lastError,
+      compact(claimed),
+    );
+    if (!claimedRun) return;
+
+    try {
+      await dependencies.createAgentActivity(claimedRun.linearSessionId, {
+        type: "elicitation",
+        body: pending.summary,
+      });
+    } catch (error) {
+      const retryable = result("RECONCILIATION_RETRYABLE", "Linear continuation elicitation delivery failed.", [{
+        path: `linear-session:${claimedRun.linearSessionId}`,
+        line: 1,
+        detail: message(error),
+      }]);
+      const restored = recovery.classification !== "RECONCILIATION_RETRYABLE"
+        && recovery.classification !== "CLEANUP_PENDING"
+        && (run.state === "waiting_for_agent" || recovery.classification === "PR_PENDING")
+        ? { ...pending, retryable }
+        : retryable;
+      dependencies.store.compareAndSetLastError(
+        claimedRun.linearIssueId,
+        claimedRun.state,
+        compact(claimed),
+        compact(restored),
+      );
+      throw error;
+    }
+
+    dependencies.store.compareAndSetLastError(
+      claimedRun.linearIssueId,
+      claimedRun.state,
+      compact(claimed),
+      compact({ ...withoutRetryable, delivery: "delivered" as const }),
+    );
+  }
+
+  async function retryWaitingContinuation(run: RunRecord): Promise<void> {
+    const stored = parseRecovery(run);
+    const recovery = stored && stored.classification !== "RECONCILIATION_RETRYABLE"
+      ? stored
+      : {
+          ...result(
+            "WAITING_FOR_AGENT",
+            "Explicit continuation is required to resume this retained execution.",
+            [{
+              path: `bridge:${run.linearIssueId}`,
+              line: 1,
+              detail: "retained execution requires an explicit continuation",
+            }],
+          ),
+          retryable: stored,
+        };
+    if (recovery.delivery === "delivered") return;
+    await requestContinuation(run, recovery);
   }
 
   async function loadIssue(run: RunRecord): Promise<IssueExecutionContext | undefined> {
@@ -287,12 +481,12 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
       if (evidence.length > 0) markFailed(run, "Stored Linear issue metadata does not match Linear.", evidence);
       return evidence.length === 0 ? issue : undefined;
     } catch (error) {
-      markFailed(run, "Linear issue could not be inspected during reconciliation.", [{
+      recordRetryable(run, "Linear issue inspection failed and will be retried.", [{
         path: `linear:${run.issueIdentifier}`,
         line: 1,
         detail: message(error),
       }]);
-      return undefined;
+      throw error;
     }
   }
 
@@ -331,6 +525,39 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
   }
 
   async function retryTerminalCleanup(run: RunRecord, pending: CleanupPending): Promise<void> {
+    if (pending.targetState === "cancelled") {
+      try {
+        await dependencies.abortRunByIssue(run.linearIssueId);
+      } catch (error) {
+        dependencies.store.transition(run.linearIssueId, [run.state], run.state, {
+          lastError: compact(pendingCleanup(pending.targetState, pending.terminalResult, [{
+            path: `bridge:${run.linearIssueId}`,
+            line: 1,
+            detail: `Execution quiescence could not be confirmed; cleanup deferred: ${message(error)}`,
+          }])),
+        });
+        throw error;
+      }
+      try {
+        await inspectArtifacts(run, { requireWorktree: run.baseSha !== null });
+      } catch (error) {
+        if (error instanceof ArtifactError) {
+          markFailed(run, "Cancellation metadata validation failed.", error.evidence);
+          return;
+        }
+        const evidence = error instanceof RetryableArtifactError
+          ? error.evidence
+          : [{ path: run.worktree, line: 1, detail: message(error) }];
+        dependencies.store.transition(run.linearIssueId, [run.state], run.state, {
+          lastError: compact(pendingCleanup(
+            pending.targetState,
+            pending.terminalResult,
+            evidence,
+          )),
+        });
+        throw error;
+      }
+    }
     if (run.baseSha === null) {
       finishTerminal(run, pending);
       return;
@@ -388,13 +615,6 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
   }
 
   async function cancel(run: RunRecord): Promise<void> {
-    try {
-      await inspectArtifacts(run, { requireWorktree: run.baseSha !== null });
-    } catch (error) {
-      const evidence = error instanceof ArtifactError ? error.evidence : [{ path: run.worktree, line: 1, detail: message(error) }];
-      markFailed(run, "Cancellation metadata validation failed.", evidence);
-      return;
-    }
     const cancellation = result("CANCELLED", "Linear issue was canceled; execution stopped.", [{
       path: `linear:${run.issueIdentifier}`,
       line: 1,
@@ -412,9 +632,15 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
         requirePr: true,
       }))!;
     } catch (error) {
-      const evidence = error instanceof ArtifactError ? error.evidence : [{ path: run.worktree, line: 1, detail: message(error) }];
-      markFailed(run, "Stored execution artifacts do not match Git or GitHub.", evidence);
-      return;
+      if (error instanceof ArtifactError) {
+        markFailed(run, "Stored execution artifacts do not match Git or GitHub.", error.evidence);
+        return;
+      }
+      const evidence = error instanceof RetryableArtifactError
+        ? error.evidence
+        : [{ path: run.worktree, line: 1, detail: message(error) }];
+      recordRetryable(run, "Execution artifacts could not be inspected and will be retried.", evidence);
+      throw error;
     }
 
     if (isCompleted(issue) && isMerged(pullRequest)) {
@@ -434,7 +660,25 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
       const waiting = dependencies.store.transition(run.linearIssueId, [run.state], "waiting_for_agent", {
         lastError: compact(recovery),
       });
-      await requestContinuation(waiting, recovery.summary);
+      await requestContinuation(waiting, recovery);
+      return;
+    }
+    const recovery = parseRecovery(run);
+    if (
+      run.state === "pr_open"
+      && recovery?.classification === "PR_PENDING"
+      && isOpen(pullRequest)
+    ) {
+      try {
+        await dependencies.resumePrPending(run);
+      } catch (error) {
+        recordRetryable(run, "Pull request verification/readiness could not be resumed and will be retried.", [{
+          path: `github:pr/${pullRequest.number}`,
+          line: 1,
+          detail: message(error),
+        }]);
+        throw error;
+      }
       return;
     }
     if (run.state === "pr_open" && isOpen(pullRequest) && !pullRequest.isDraft && isReview(issue)) {
@@ -453,11 +697,12 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
       try {
         await dependencies.resumePreflightRun(run);
       } catch (error) {
-        markFailed(run, "Interrupted preflight could not be resumed safely.", [{
+        recordRetryable(run, "Interrupted preflight could not be resumed and will be retried.", [{
           path: `bridge:${run.linearIssueId}`,
           line: 1,
           detail: message(error),
         }]);
+        throw error;
       }
       return;
     }
@@ -466,19 +711,28 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
       try {
         await inspectArtifacts(run, { requireWorktree: true, requireOmpSession: true });
       } catch (error) {
-        const evidence = error instanceof ArtifactError ? error.evidence : [{ path: run.worktree, line: 1, detail: message(error) }];
-        markFailed(run, "Interrupted execution artifacts are missing or inconsistent.", evidence);
-        return;
+        if (error instanceof ArtifactError) {
+          markFailed(run, "Interrupted execution artifacts are missing or inconsistent.", error.evidence);
+          return;
+        }
+        const evidence = error instanceof RetryableArtifactError
+          ? error.evidence
+          : [{ path: run.worktree, line: 1, detail: message(error) }];
+        recordRetryable(run, "Interrupted execution artifacts could not be inspected and will be retried.", evidence);
+        throw error;
       }
-      const recovery = result("INTERRUPTED_EXECUTION", "Execution was interrupted; explicit continuation is required.", [{
-        path: `bridge:${run.linearIssueId}`,
-        line: 1,
-        detail: "startup found a run still marked running and did not duplicate its OMP turn",
-      }]);
+      const storedRecovery = parseRecovery(run);
+      const recovery = storedRecovery?.classification === "PR_PENDING"
+        ? storedRecovery
+        : result("INTERRUPTED_EXECUTION", "Execution was interrupted; explicit continuation is required.", [{
+            path: `bridge:${run.linearIssueId}`,
+            line: 1,
+            detail: "startup found a run still marked running and did not duplicate its OMP turn",
+          }]);
       const waiting = dependencies.store.transition(run.linearIssueId, ["running"], "waiting_for_agent", {
         lastError: compact(recovery),
       });
-      await requestContinuation(waiting, recovery.summary);
+      await requestContinuation(waiting, recovery);
       return;
     }
 
@@ -490,20 +744,17 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
           requirePr: run.prNumber !== null,
         });
       } catch (error) {
-        const evidence = error instanceof ArtifactError ? error.evidence : [{ path: run.worktree, line: 1, detail: message(error) }];
-        markFailed(run, "Retained execution artifacts are missing or inconsistent.", evidence);
-        return;
-      }
-      let summary = "Explicit continuation is required to resume this retained execution.";
-      if (run.lastError) {
-        try {
-          const recovery = JSON.parse(run.lastError) as { summary?: unknown };
-          if (typeof recovery.summary === "string" && recovery.summary.trim()) summary = recovery.summary;
-        } catch {
-          // Keep the safe generic continuation request for legacy evidence.
+        if (error instanceof ArtifactError) {
+          markFailed(run, "Retained execution artifacts are missing or inconsistent.", error.evidence);
+          return;
         }
+        const evidence = error instanceof RetryableArtifactError
+          ? error.evidence
+          : [{ path: run.worktree, line: 1, detail: message(error) }];
+        recordRetryable(run, "Retained execution artifacts could not be inspected and will be retried.", evidence);
+        throw error;
       }
-      await requestContinuation(run, summary);
+      await retryWaitingContinuation(run);
       return;
     }
 
@@ -535,11 +786,26 @@ export function createLifecycle(dependencies: LifecycleDependencies): Lifecycle 
         await cancel(run);
       } else if (run.state === "pr_open" || run.state === "review") {
         await reconcilePullRequest(run, issue);
+      } else if (run.state === "waiting_for_agent") {
+        await retryWaitingContinuation(run);
       }
     },
 
     async reconcileStartup(): Promise<void> {
-      for (const run of dependencies.store.listNonTerminal()) await reconcileRun(run);
+      const errors: Error[] = [];
+      for (const run of dependencies.store.listNonTerminal()) {
+        try {
+          await reconcileRun(run);
+        } catch (error) {
+          errors.push(new Error(`${run.issueIdentifier}: ${message(error)}`));
+        }
+      }
+      if (errors.length > 0) {
+        throw new AggregateError(
+          errors,
+          `Lifecycle reconciliation completed with retryable errors: ${errors.map((error) => error.message).join("; ")}`,
+        );
+      }
     },
   };
 }
@@ -557,8 +823,10 @@ function getProductionLifecycle(): Lifecycle {
     inspectWorktree,
     removeCleanWorktree,
     resolveOmpSession: resolveStoredOmpSession,
+    abortRunByIssue,
     createAgentActivity,
     resumePreflightRun,
+    resumePrPending,
   });
   return productionLifecycle;
 }

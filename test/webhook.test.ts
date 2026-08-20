@@ -10,6 +10,7 @@ import type {
   createLinearWebhookRequestHandler,
   IssueWebhookPayload,
 } from "../src/linear/webhook.js";
+import type { startServer as startServerFunction } from "../src/server.js";
 
 const webhookSecret = "webhook-test-secret";
 
@@ -23,10 +24,15 @@ type WebhookResponse = {
 type PostWebhook = (body: string, signature?: string) => Promise<WebhookResponse>;
 type CreateWebhookHandler = typeof createLinearWebhookRequestHandler;
 type IssueHandler = (payload: IssueWebhookPayload) => Promise<void>;
+type StartServer = typeof startServerFunction;
 
 
 async function withServer(
-  run: (postWebhook: PostWebhook, createWebhookHandler: CreateWebhookHandler) => Promise<void>,
+  run: (
+    postWebhook: PostWebhook,
+    createWebhookHandler: CreateWebhookHandler,
+    startServer: StartServer,
+  ) => Promise<void>,
 ): Promise<void> {
   process.env.NODE_ENV = "test";
   process.env.LINEAR_CLIENT_ID = "client";
@@ -51,7 +57,7 @@ async function withServer(
 
     const { createLinearWebhookRequestHandler: createWebhookHandler } =
       await import("../src/linear/webhook.js");
-    const { createApp } = await import("../src/server.js");
+    const { createApp, startServer } = await import("../src/server.js");
     const activeServer = await new Promise<Server>((resolve, reject) => {
       const listeningServer = createApp().listen(0, "127.0.0.1", () => resolve(listeningServer));
       server = listeningServer;
@@ -61,7 +67,11 @@ async function withServer(
     const address = activeServer.address();
     assert(address && typeof address === "object");
     const origin = `http://127.0.0.1:${address.port}`;
-    await run((body, signature) => postWebhook(origin, body, signature), createWebhookHandler);
+    await run(
+      (body, signature) => postWebhook(origin, body, signature),
+      createWebhookHandler,
+      startServer,
+    );
   } finally {
     if (server?.listening) {
       await new Promise<void>((resolve, reject) => {
@@ -307,4 +317,50 @@ test("returns bounded JSON when the raw body exceeds one MiB", () =>
     assert.equal(response.status, 413);
     assert.deepEqual(response.json, { ok: false, error: "payload_too_large" });
     assertBoundedJson(response);
+  }));
+
+test("finishes startup reconciliation before listening", () =>
+  withServer(async (_postWebhook, _createWebhookHandler, startServer) => {
+    const events: string[] = [];
+    let finishReconciliation!: () => void;
+    const reconciliation = new Promise<void>((resolve) => {
+      finishReconciliation = resolve;
+    });
+
+    const startup = startServer({
+      reconcileStartup: async () => {
+        events.push("reconcile");
+        await reconciliation;
+        events.push("reconciled");
+      },
+      listen: () => {
+        events.push("listen");
+      },
+    });
+
+    await Promise.resolve();
+    assert.deepEqual(events, ["reconcile"]);
+
+    finishReconciliation();
+    await startup;
+    assert.deepEqual(events, ["reconcile", "reconciled", "listen"]);
+  }));
+
+test("does not listen when startup reconciliation fails", () =>
+  withServer(async (_postWebhook, _createWebhookHandler, startServer) => {
+    const failure = new Error("reconciliation failed");
+    let listened = false;
+
+    await assert.rejects(
+      startServer({
+        reconcileStartup: async () => {
+          throw failure;
+        },
+        listen: () => {
+          listened = true;
+        },
+      }),
+      (error) => error === failure,
+    );
+    assert.equal(listened, false);
   }));

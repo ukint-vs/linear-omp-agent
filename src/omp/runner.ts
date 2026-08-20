@@ -183,6 +183,8 @@ export type OmpImplementationSessionFactory = (input: {
 }) => Promise<OmpImplementationSession>;
 
 export type RunOmpImplementationOptions = {
+  verificationCommands: readonly string[];
+  signal?: AbortSignal;
   sessionId?: string;
   /** Test seam; production resolves logical ids with SessionManager.list. */
   listSessions?: typeof SessionManager.list;
@@ -193,6 +195,8 @@ export type RunOmpImplementationOptions = {
   timeoutMs?: number;
   /** Test seam; production uses OMP_SESSION_DIR. */
   sessionDir?: string;
+  /** Test seam for delayed progress delivery. */
+  reporter?: ProgressReporter;
 };
 export type OmpVerificationResult = z.infer<typeof ompVerificationResultSchema>;
 
@@ -237,11 +241,16 @@ export type RunOmpVerificationInput = {
   createSession?: OmpVerificationSessionFactory;
   /** Test seam; production executes the exact commands in the assigned worktree. */
   runVerificationCommand?: OmpVerificationCommandRunner;
+  /** Cancels setup, command reruns, or prompting while preserving bounded cleanup. */
+  signal?: AbortSignal;
 };
 
 type ManagedSession = {
-  session: OmpImplementationSession;
+  session?: OmpImplementationSession;
+  sessionReady: Promise<OmpImplementationSession>;
   unsubscribe: () => void;
+  timeoutMs: number;
+  disposePromise?: Promise<void>;
 };
 
 type CapturedOutput = { data?: unknown; error?: string };
@@ -250,6 +259,69 @@ const ompSessions = new Map<string, ManagedSession>();
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const MAX_OMP_CLEANUP_MS = 5_000;
+
+class OmpDeadlineError extends Error {}
+
+export class OmpNotQuiescedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OmpNotQuiescedError";
+  }
+}
+
+type OmpDeadline = {
+  signal: AbortSignal;
+  run<T>(operation: () => PromiseLike<T>): Promise<T>;
+  close(): void;
+};
+
+function createOmpDeadline(
+  timeoutMs: number,
+  message: string,
+  externalSignal?: AbortSignal,
+): OmpDeadline {
+  const controller = new AbortController();
+  const interrupted = new Promise<never>((_, reject) => {
+    const rejectInterrupted = () => {
+      const reason = controller.signal.reason;
+      reject(reason instanceof Error ? reason : new Error(String(reason ?? "OMP operation aborted")));
+    };
+    controller.signal.addEventListener("abort", rejectInterrupted, { once: true });
+    if (controller.signal.aborted) rejectInterrupted();
+  });
+  void interrupted.catch(() => {});
+  const timeout = setTimeout(
+    () => controller.abort(new OmpDeadlineError(message)),
+    timeoutMs,
+  );
+  const abortFromExternal = () => {
+    const reason = externalSignal?.reason;
+    controller.abort(reason instanceof Error ? reason : new Error(String(reason ?? "OMP operation aborted")));
+  };
+  externalSignal?.addEventListener("abort", abortFromExternal, { once: true });
+  if (externalSignal?.aborted) abortFromExternal();
+
+  return {
+    signal: controller.signal,
+    run<T>(operation: () => PromiseLike<T>): Promise<T> {
+      if (controller.signal.aborted) {
+        const reason = controller.signal.reason;
+        return Promise.reject(reason instanceof Error ? reason : new Error(String(reason ?? "OMP operation aborted")));
+      }
+      return Promise.race([Promise.resolve().then(operation), interrupted]);
+    },
+    close() {
+      clearTimeout(timeout);
+      externalSignal?.removeEventListener("abort", abortFromExternal);
+    },
+  };
+}
+
+function cleanupTimeoutMs(timeoutMs: number): number {
+  return Math.min(timeoutMs, MAX_OMP_CLEANUP_MS);
 }
 
 function failedImplementationResult(error: unknown): OmpImplementationResult {
@@ -494,10 +566,12 @@ function verificationCommandEvidence(
 export function buildOmpImplementationPrompt(
   payload: AgentSessionWebhook,
   worktreePath: string,
+  verificationCommands: readonly string[],
 ): string {
   return `${OMP_IMPLEMENTATION_SKILL_COMMAND} ${JSON.stringify({
     assignedWorktree: path.resolve(worktreePath),
     issue: payload.agentSession?.issue ?? null,
+    verificationCommands,
     promptContext: payload.promptContext ?? payload.agentSession?.promptContext ?? null,
     guidance: payload.guidance?.flatMap((rule) => rule.body?.trim() ? [rule.body.trim()] : []) ?? [],
     followUp: payload.action === "prompted"
@@ -553,30 +627,52 @@ function captureStructuredYield(event: AgentSessionEvent): CapturedOutput | unde
 async function disposeOmpSession(agentSessionId: string): Promise<void> {
   const managed = ompSessions.get(agentSessionId);
   if (!managed) return;
-  ompSessions.delete(agentSessionId);
+  if (managed.disposePromise) return managed.disposePromise;
 
-  let unsubscribeError: unknown;
-  try {
-    managed.unsubscribe();
-  } catch (error) {
-    unsubscribeError = error;
-  }
+  const cleanup = (async () => {
+    let session: OmpImplementationSession;
+    try {
+      session = await managed.sessionReady;
+    } catch {
+      // Session creation failed before an OMP session existed.
+      if (ompSessions.get(agentSessionId) === managed) ompSessions.delete(agentSessionId);
+      return;
+    }
 
-  try {
-    await managed.session.dispose();
-  } catch (disposeError) {
-    if (unsubscribeError) {
+    let unsubscribeError: unknown;
+    try {
+      managed.unsubscribe();
+    } catch (error) {
+      unsubscribeError = error;
+    }
+
+    let disposeError: unknown;
+    try {
+      await session.dispose();
+    } catch (error) {
+      disposeError = error;
+    }
+
+    // A rejected dispose does not prove quiescence; retain this generation so
+    // another run cannot claim the same live OMP session.
+    if (!disposeError && ompSessions.get(agentSessionId) === managed) {
+      ompSessions.delete(agentSessionId);
+    }
+
+    if (unsubscribeError && disposeError) {
       throw new AggregateError([unsubscribeError, disposeError], "OMP session cleanup failed");
     }
-    throw disposeError;
-  }
-  if (unsubscribeError) throw unsubscribeError;
+    if (disposeError) throw disposeError;
+    if (unsubscribeError) throw unsubscribeError;
+  })();
+  managed.disposePromise = cleanup;
+  return cleanup;
 }
 
 export async function runOmpImplementation(
   payload: AgentSessionWebhook,
-  worktreePath = config.REPO_ROOT,
-  options: RunOmpImplementationOptions = {},
+  worktreePath: string,
+  options: RunOmpImplementationOptions,
 ): Promise<OmpImplementationResult> {
   const agentSessionId = payload.agentSession?.id;
   if (!agentSessionId) return failedImplementationResult("agentSession.id is required to run OMP");
@@ -589,40 +685,58 @@ export async function runOmpImplementation(
     return failedImplementationResult("OMP timeout must be a positive integer");
   }
 
+  const deadline = createOmpDeadline(
+    timeoutMs,
+    `OMP implementation timed out after ${timeoutMs}ms`,
+    options.signal,
+  );
   const sessionDir = path.resolve(options.sessionDir ?? config.OMP_SESSION_DIR);
-  const reporter = new ProgressReporter({ agentSessionId });
+  const reporter = options.reporter ?? new ProgressReporter({ agentSessionId });
   const createSession = options.createSession ?? createOmpImplementationSession;
+  let createSessionPromise: Promise<OmpImplementationSession> | undefined;
   let managed: ManagedSession | undefined;
   let captureOutput = () => {};
-  let timeout: ReturnType<typeof setTimeout> | undefined;
   let result: OmpImplementationResult | undefined;
 
   try {
-    const sessionFile = options.sessionId !== undefined
-      ? await resolveOmpSessionFile(
-        options.sessionId,
+    const sessionId = options.sessionId;
+    const persistedSessionFile = sessionId === undefined
+      ? undefined
+      : await deadline.run(() => resolveOmpSessionFile(
+        sessionId,
         worktreePath,
         sessionDir,
         options.listSessions ?? SessionManager.list,
-      )
-      : undefined;
-    const session = await createSession({
+      ));
+    createSessionPromise = Promise.resolve().then(() => createSession({
       worktreePath,
       sessionDir,
-      sessionFile,
+      sessionFile: persistedSessionFile,
+    }));
+    let managedEntry!: ManagedSession;
+    const sessionReady = createSessionPromise.then((session) => {
+      managedEntry.session = session;
+      return session;
     });
-    managed = {
-      session,
+    managedEntry = {
+      sessionReady,
       unsubscribe: () => {},
+      timeoutMs,
     };
+    managed = managedEntry;
+    // Reserve this Agent Session before awaiting setup so a late factory
+    // cannot lose ownership while the implementation deadline is unwinding.
     ompSessions.set(agentSessionId, managed);
+    const session = await deadline.run(() => createSessionPromise!);
+    managed.session = session;
     managed.unsubscribe = session.subscribe((event) => handleOmpEvent(event, reporter));
 
-    if (!session.sessionFile) throw new Error("OMP session is not file-backed");
-    await options.onSessionCreated?.({
+    const sessionFile = session.sessionFile;
+    if (!sessionFile) throw new Error("OMP session is not file-backed");
+    await deadline.run(() => Promise.resolve(options.onSessionCreated?.({
       sessionId: session.sessionId,
-      sessionFile: session.sessionFile,
-    });
+      sessionFile,
+    })));
     if (ompSessions.get(agentSessionId) !== managed) {
       throw new Error("OMP implementation session was cancelled before prompt");
     }
@@ -637,31 +751,26 @@ export async function runOmpImplementation(
       if (event.type === "agent_end" && event.isTerminal !== false) resolveTerminal();
     });
 
-    const prompt = buildOmpImplementationPrompt(payload, worktreePath);
+    const prompt = buildOmpImplementationPrompt(payload, worktreePath, options.verificationCommands);
     const invocation = parseSkillInvocation(prompt);
     if (invocation?.name !== "implement-issue") {
       throw new Error("Invalid OMP implementation skill invocation");
     }
     const skill = session.skills.find((candidate) => candidate.name === invocation.name);
     if (!skill) throw new Error("Required OMP skill implement-issue was not discovered in the worktree");
-    const built = await buildSkillPromptMessage(skill, invocation.args, "user");
+    const built = await deadline.run(() => buildSkillPromptMessage(skill, invocation.args, "user"));
 
     reporter.startHeartbeat();
-    await Promise.race([
-      session.promptCustomMessage(
-        {
-          customType: SKILL_PROMPT_MESSAGE_TYPE,
-          content: built.message,
-          display: true,
-          details: built.details,
-          attribution: "user",
-        },
-        { streamingBehavior: "followUp", queueChipText: prompt },
-      ).then(() => terminal),
-      new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error(`OMP implementation timed out after ${timeoutMs}ms`)), timeoutMs);
-      }),
-    ]);
+    await deadline.run(() => session.promptCustomMessage(
+      {
+        customType: SKILL_PROMPT_MESSAGE_TYPE,
+        content: built.message,
+        display: true,
+        details: built.details,
+        attribution: "user",
+      },
+      { streamingBehavior: "followUp", queueChipText: prompt },
+    ).then(() => terminal));
 
     if (output?.error) throw new Error(output.error);
     if (!("data" in (output ?? {}))) {
@@ -672,17 +781,8 @@ export async function runOmpImplementation(
       ? sanitizeImplementationResult(parsed.data)
       : failedImplementationResult(`Invalid OMP implementation result: ${parsed.error.message}`);
   } catch (error) {
-    let failure = errorMessage(error);
-    if (managed?.session.isStreaming) {
-      try {
-        await managed.session.abort();
-      } catch (abortError) {
-        failure = `${failure}; OMP abort failed: ${errorMessage(abortError)}`;
-      }
-    }
-    result = failedImplementationResult(failure);
+    result = failedImplementationResult(error);
   } finally {
-    clearTimeout(timeout);
     const cleanupErrors: string[] = [];
     try {
       captureOutput();
@@ -691,22 +791,65 @@ export async function runOmpImplementation(
     }
     reporter.clearToolRuns();
     reporter.stopHeartbeat();
-    try {
-      await reporter.flush();
-    } catch (error) {
-      cleanupErrors.push(`OMP progress flush failed: ${errorMessage(error)}`);
-    }
-    if (managed) {
+
+    const cleanupDeadline = deadline.signal.aborted
+      ? createOmpDeadline(
+        cleanupTimeoutMs(timeoutMs),
+        `OMP implementation cleanup timed out after ${cleanupTimeoutMs(timeoutMs)}ms`,
+      )
+      : deadline;
+    let quiescenceError: OmpNotQuiescedError | undefined;
+    if (managed?.session?.isStreaming && result?.outcome === "FAILED") {
       try {
-        await disposeOmpSession(agentSessionId);
+        await cleanupDeadline.run(() => managed!.session!.abort());
       } catch (error) {
-        cleanupErrors.push(`OMP dispose failed: ${errorMessage(error)}`);
+        if (error instanceof OmpDeadlineError) {
+          quiescenceError = new OmpNotQuiescedError(error.message);
+        }
+        cleanupErrors.push(`OMP abort failed: ${errorMessage(error)}`);
       }
     }
+
+    const flush = reporter.flush().then(
+      () => undefined,
+      (error) => `OMP progress flush failed: ${errorMessage(error)}`,
+    );
+    let dispose: Promise<string | undefined> | undefined;
+    if (managed) {
+      dispose = disposeOmpSession(agentSessionId).then(
+        () => undefined,
+        (error) => `OMP dispose failed: ${errorMessage(error)}`,
+      );
+    }
+
+    try {
+      const outcomes = await cleanupDeadline.run(() => Promise.all([
+        flush,
+        dispose ?? Promise.resolve(undefined),
+      ]));
+      cleanupErrors.push(...outcomes.filter((error): error is string => error !== undefined));
+    } catch (error) {
+      if (error instanceof OmpDeadlineError) {
+        quiescenceError = new OmpNotQuiescedError(error.message);
+      }
+      if (!(error instanceof OmpDeadlineError && !managed)) {
+        cleanupErrors.push(errorMessage(error));
+      }
+    } finally {
+      if (cleanupDeadline !== deadline) cleanupDeadline.close();
+      deadline.close();
+    }
+
     if (cleanupErrors.length) {
       const prior = result?.error ? `${result.error}; ` : "";
       result = failedImplementationResult(`${prior}${cleanupErrors.join("; ")}`);
     }
+    if (managed && ompSessions.get(agentSessionId) === managed) {
+      quiescenceError ??= new OmpNotQuiescedError(
+        "OMP implementation session cleanup did not quiesce",
+      );
+    }
+    if (quiescenceError) throw quiescenceError;
   }
 
   return result ?? failedImplementationResult("OMP implementation ended without a result");
@@ -719,34 +862,28 @@ export async function runOmpVerification(input: RunOmpVerificationInput): Promis
   }
   if (!input.baseBranch.trim()) return failedVerificationResult("OMP verification base branch is required");
 
+  const operation = createOmpDeadline(
+    timeoutMs,
+    `OMP verification timed out after ${timeoutMs}ms`,
+    input.signal,
+  );
   let session: OmpVerificationSession | undefined;
   let createSessionPromise: Promise<OmpVerificationSession> | undefined;
   let unsubscribe = () => {};
-  let timeout: ReturnType<typeof setTimeout> | undefined;
   let result: OmpVerificationResult | undefined;
   let commandEvidence: OmpVerificationResult["evidence"] = [];
-  const controller = new AbortController();
   const deadline = Date.now() + timeoutMs;
-  let rejectTimeout!: (error: Error) => void;
-  const timedOut = new Promise<never>((_, reject) => {
-    rejectTimeout = reject;
-  });
-  timeout = setTimeout(() => {
-    const error = new Error(`OMP verification timed out after ${timeoutMs}ms`);
-    rejectTimeout(error);
-    controller.abort(error);
-  }, timeoutMs);
-  const beforeDeadline = <T>(operation: () => PromiseLike<T>): Promise<T> => {
-    controller.signal.throwIfAborted();
-    return Promise.race([Promise.resolve().then(operation), timedOut]);
+  let disposePromise: Promise<void> | undefined;
+  const beginDispose = (target: OmpVerificationSession): Promise<void> => {
+    if (disposePromise) return disposePromise;
+    try {
+      disposePromise = Promise.resolve(target.dispose());
+    } catch (error) {
+      disposePromise = Promise.reject(error);
+    }
+    void disposePromise.catch(() => {});
+    return disposePromise;
   };
-  let sessionDisposed = false;
-  const disposeSession = async (target: OmpVerificationSession): Promise<void> => {
-    if (sessionDisposed) return;
-    sessionDisposed = true;
-    await target.dispose();
-  };
-
 
   try {
     if (input.verificationCommands.length === 0) {
@@ -757,16 +894,16 @@ export async function runOmpVerification(input: RunOmpVerificationInput): Promis
     }
 
     const sessionDir = path.resolve(input.sessionDir ?? config.OMP_SESSION_DIR);
-    await beforeDeadline(() => mkdir(sessionDir, { recursive: true, mode: 0o700 }));
-    const resolvedSessionDir = await beforeDeadline(() => realpath(sessionDir));
-    const resolvedWorktreePath = await beforeDeadline(() => realpath(input.worktreePath));
+    await operation.run(() => mkdir(sessionDir, { recursive: true, mode: 0o700 }));
+    const resolvedSessionDir = await operation.run(() => realpath(sessionDir));
+    const resolvedWorktreePath = await operation.run(() => realpath(input.worktreePath));
     const runCommand = input.runVerificationCommand ?? runBridgeVerificationCommand;
     const commandResults: OmpVerificationCommandResult[] = [];
     for (const command of input.verificationCommands) {
-      const commandResult = await beforeDeadline(() => runCommand({
+      const commandResult = await operation.run(() => runCommand({
         command,
         cwd: resolvedWorktreePath,
-        signal: controller.signal,
+        signal: operation.signal,
         deadline,
       }));
       if (!Number.isInteger(commandResult.exitCode) || commandResult.exitCode < 0) {
@@ -791,7 +928,7 @@ export async function runOmpVerification(input: RunOmpVerificationInput): Promis
       sessionDir: resolvedSessionDir,
       sessionFile,
     }));
-    session = await beforeDeadline(() => createSessionPromise!);
+    session = await operation.run(() => createSessionPromise!);
 
     let output: CapturedOutput | undefined;
     let resolveTerminal!: () => void;
@@ -816,9 +953,9 @@ export async function runOmpVerification(input: RunOmpVerificationInput): Promis
     if (invocation?.name !== "verify-pr") throw new Error("Invalid OMP verification skill invocation");
     const skill = session.skills.find((candidate) => candidate.name === invocation.name);
     if (!skill) throw new Error("Required OMP skill verify-pr was not discovered in the worktree");
-    const built = await beforeDeadline(() => buildSkillPromptMessage(skill, invocation.args, "user"));
+    const built = await operation.run(() => buildSkillPromptMessage(skill, invocation.args, "user"));
 
-    await beforeDeadline(() => session!.promptCustomMessage(
+    await operation.run(() => session!.promptCustomMessage(
       {
         customType: SKILL_PROMPT_MESSAGE_TYPE,
         content: built.message,
@@ -840,33 +977,75 @@ export async function runOmpVerification(input: RunOmpVerificationInput): Promis
       result = { ...invalid, evidence: [...invalid.evidence, ...commandEvidence] };
     }
   } catch (error) {
-    let failure = errorMessage(error);
-    if (session?.isStreaming) {
-      try {
-        await Promise.race([session.abort(), timedOut]);
-      } catch (abortError) {
-        failure = `${failure}; OMP verification abort failed: ${errorMessage(abortError)}`;
-      }
-    }
-    const failed = failedVerificationResult(failure);
+    const failed = failedVerificationResult(error);
     result = { ...failed, evidence: [...failed.evidence, ...commandEvidence] };
   } finally {
+    operation.close();
     const cleanupErrors: string[] = [];
+    let quiescenceError: OmpNotQuiescedError | undefined;
     try {
       unsubscribe();
     } catch (error) {
       cleanupErrors.push(`OMP verification subscription cleanup failed: ${errorMessage(error)}`);
     }
+
     if (session) {
+      if (session.isStreaming && result?.classification === "FAIL") {
+        const abortDeadline = createOmpDeadline(
+          cleanupTimeoutMs(timeoutMs),
+          `OMP verification abort timed out after ${cleanupTimeoutMs(timeoutMs)}ms`,
+        );
+        try {
+          await abortDeadline.run(() => session!.abort());
+        } catch (error) {
+          if (input.signal?.aborted && error instanceof OmpDeadlineError) {
+            quiescenceError = new OmpNotQuiescedError(error.message);
+          }
+          cleanupErrors.push(`OMP verification abort failed: ${errorMessage(error)}`);
+        } finally {
+          abortDeadline.close();
+        }
+      }
+
+      const disposeDeadline = createOmpDeadline(
+        cleanupTimeoutMs(timeoutMs),
+        `OMP verification dispose timed out after ${cleanupTimeoutMs(timeoutMs)}ms`,
+      );
+      const disposing = beginDispose(session);
       try {
-        await Promise.race([disposeSession(session), timedOut]);
+        await disposeDeadline.run(() => disposing);
       } catch (error) {
+        if (input.signal?.aborted && error instanceof OmpDeadlineError) {
+          quiescenceError = new OmpNotQuiescedError(error.message);
+        }
         cleanupErrors.push(`OMP verification dispose failed: ${errorMessage(error)}`);
+      } finally {
+        disposeDeadline.close();
       }
     } else if (createSessionPromise) {
-      void createSessionPromise.then(disposeSession).catch(() => {});
+      const lateCleanup = createSessionPromise.then(
+        (created) => beginDispose(created),
+        () => undefined,
+      );
+      void lateCleanup.catch(() => {});
+      const cleanupDeadline = createOmpDeadline(
+        cleanupTimeoutMs(timeoutMs),
+        `OMP verification late-session cleanup timed out after ${cleanupTimeoutMs(timeoutMs)}ms`,
+      );
+      try {
+        await cleanupDeadline.run(() => lateCleanup);
+      } catch (error) {
+        if (input.signal?.aborted && error instanceof OmpDeadlineError) {
+          quiescenceError = new OmpNotQuiescedError(error.message);
+        }
+        if (!(error instanceof OmpDeadlineError)) {
+          cleanupErrors.push(`OMP verification dispose failed: ${errorMessage(error)}`);
+        }
+      } finally {
+        cleanupDeadline.close();
+      }
     }
-    clearTimeout(timeout);
+
     if (cleanupErrors.length) {
       const cleanupFailure = cleanupErrors.join("; ");
       const failure = result?.classification === "FAIL"
@@ -878,6 +1057,7 @@ export async function runOmpVerification(input: RunOmpVerificationInput): Promis
         evidence: [...(result?.evidence ?? commandEvidence), ...failed.evidence],
       };
     }
+    if (quiescenceError) throw quiescenceError;
   }
 
   return result ?? failedVerificationResult("OMP verification ended without a result");
@@ -885,7 +1065,7 @@ export async function runOmpVerification(input: RunOmpVerificationInput): Promis
 
 export async function queueOmpFollowUp(agentSessionId: string, prompt: string): Promise<boolean> {
   const managed = ompSessions.get(agentSessionId);
-  if (!managed?.session.isStreaming) return false;
+  if (!managed?.session?.isStreaming) return false;
   await managed.session.followUp(prompt);
   return true;
 }
@@ -896,25 +1076,53 @@ export async function abortOmpSession(agentSessionId: string): Promise<boolean> 
 
   let aborted = false;
   let abortError: unknown;
+  let quiescenceError: OmpNotQuiescedError | undefined;
+  const abortDeadline = createOmpDeadline(
+    cleanupTimeoutMs(managed.timeoutMs),
+    `OMP abort timed out after ${cleanupTimeoutMs(managed.timeoutMs)}ms`,
+  );
   try {
-    if (managed.session.isStreaming) {
+    if (managed.session?.isStreaming) {
       aborted = true;
-      await managed.session.abort();
+      await abortDeadline.run(() => managed.session!.abort());
     }
   } catch (error) {
     abortError = error;
-  } finally {
-    try {
-      await disposeOmpSession(agentSessionId);
-    } catch (disposeError) {
-      if (abortError) {
-        throw new AggregateError([abortError, disposeError], "OMP abort and dispose failed");
-      }
-      throw disposeError;
+    if (error instanceof OmpDeadlineError) {
+      quiescenceError = new OmpNotQuiescedError(error.message);
     }
+  } finally {
+    abortDeadline.close();
   }
 
+  let disposeError: unknown;
+  const disposeDeadline = createOmpDeadline(
+    cleanupTimeoutMs(managed.timeoutMs),
+    `OMP dispose timed out after ${cleanupTimeoutMs(managed.timeoutMs)}ms`,
+  );
+  const disposing = disposeOmpSession(agentSessionId);
+  try {
+    await disposeDeadline.run(() => disposing);
+  } catch (error) {
+    disposeError = error;
+    if (error instanceof OmpDeadlineError) {
+      quiescenceError = new OmpNotQuiescedError(error.message);
+    }
+  } finally {
+    disposeDeadline.close();
+  }
+
+  if (!quiescenceError && ompSessions.get(agentSessionId) === managed) {
+    quiescenceError = new OmpNotQuiescedError(
+      "OMP session cleanup did not quiesce",
+    );
+  }
+  if (quiescenceError) throw quiescenceError;
+  if (abortError && disposeError) {
+    throw new AggregateError([abortError, disposeError], "OMP abort and dispose failed");
+  }
   if (abortError) throw abortError;
+  if (disposeError) throw disposeError;
   return aborted;
 }
 

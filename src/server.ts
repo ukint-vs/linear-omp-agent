@@ -3,6 +3,7 @@ import express, { type Request, type Response } from "express";
 import { config, publicConfig } from "./config.js";
 import { completeOAuthInstall, consumeOAuthState, createInstallUrl } from "./oauth.js";
 import { handleLinearWebhookRequest } from "./linear/webhook.js";
+import { reconcileStartup as reconcileLifecycleStartup } from "./linear/lifecycle.js";
 
 
 function installSecretFromRequest(req: Request): string | undefined {
@@ -104,10 +105,25 @@ export function createApp() {
 
   return app;
 }
+export async function startServer({
+  reconcileStartup = reconcileLifecycleStartup,
+  listen = () => {
+    createApp().listen(config.PORT, config.HOST, () => {
+      console.log("linear OMP agent listening", publicConfig());
+    });
+  },
+}: {
+  reconcileStartup?: () => Promise<void>;
+  listen?: () => void;
+} = {}): Promise<void> {
+  await reconcileStartup();
+  listen();
+}
+
 
 if (process.env.NODE_ENV !== "test") {
-  const app = createApp();
-  app.listen(config.PORT, config.HOST, () => {
-    console.log("linear OMP agent listening", publicConfig());
+  void startServer().catch((error: unknown) => {
+    console.error("linear OMP agent startup failed", error);
+    process.exitCode = 1;
   });
 }

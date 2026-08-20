@@ -205,11 +205,13 @@ export class ProgressReporter {
   }
 
   action(action: string, parameter: string): void {
-    const body = parameter.trim() ? `${action}: ${parameter}` : action;
+    const safeAction = truncate(action) || "Processing";
+    const safeParameter = truncate(parameter);
+    const body = safeParameter ? `${safeAction}: ${safeParameter}` : safeAction;
     this.queue({
       type: "action",
-      action,
-      parameter: truncate(parameter),
+      action: safeAction,
+      parameter: safeParameter,
       body: truncate(body),
     });
   }

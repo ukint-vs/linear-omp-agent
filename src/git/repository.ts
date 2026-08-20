@@ -16,23 +16,42 @@ export class CommandError extends Error {
 type CommandResult = { stdout: string; stderr: string; exitCode: number };
 
 async function run(command: string[], cwd: string, allowedExitCodes: number[] = [0]): Promise<CommandResult> {
-  const process = Bun.spawn({ cmd: command, cwd, stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn({ cmd: command, cwd, env: process.env, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(process.stdout).text(),
-    new Response(process.stderr).text(),
-    process.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
   ]);
   if (!allowedExitCodes.includes(exitCode)) throw new CommandError(command, exitCode, stderr);
   return { stdout, stderr, exitCode };
 }
 
-function canonicalizeRemote(remote: string): string {
-  const trimmed = remote.trim().replace(/\/$/, "").replace(/\.git$/, "");
-  const scp = /^git@([^:]+):(.+)$/.exec(trimmed);
-  if (scp) return `https://${scp[1]}/${scp[2]}`;
-  const ssh = /^ssh:\/\/(?:git@)?([^/]+)\/(.+)$/.exec(trimmed);
-  if (ssh) return `https://${ssh[1]}/${ssh[2]}`;
-  return trimmed;
+function normalizeRemoteUrl(url: URL): string {
+  url.username = "";
+  url.password = "";
+  url.search = "";
+  url.hash = "";
+  if (url.protocol === "ssh:") url.href = url.href.replace(/^ssh:/, "https:");
+  url.pathname = url.pathname.replace(/\/$/, "").replace(/\.git$/, "");
+  return url.toString().replace(/\/$/, "");
+}
+
+export function canonicalRepositoryUrl(remote: string): string {
+  const trimmed = remote.trim();
+  const scp = /^(?:([^@/:\s]+)@)?(\[[^\]]+\]|[^@/:\s]+):(.+)$/.exec(trimmed);
+  if (
+    scp &&
+    !trimmed.includes("://") &&
+    (Boolean(scp[1]) || scp[2].startsWith("[") || scp[2].includes(".") || scp[2] === "localhost")
+  ) {
+    return normalizeRemoteUrl(new URL(`https://${scp[2]}/${scp[3]}`));
+  }
+  try {
+    return normalizeRemoteUrl(new URL(trimmed));
+  } catch {
+    if (/^[A-Za-z][A-Za-z\d+.-]*:\/\//.test(trimmed)) throw new Error("origin URL is invalid");
+  }
+  return trimmed.replace(/\/$/, "").replace(/\.git$/, "");
 }
 
 export type RepositoryInfo = { root: string; remoteUrl: string };
@@ -44,7 +63,7 @@ export async function validateRepository(repoRoot: string): Promise<RepositoryIn
   if (topLevel !== root) throw new Error(`REPO_ROOT must be the Git top level: ${root}`);
   const remote = (await run(["git", "remote", "get-url", "origin"], root)).stdout.trim();
   if (!remote) throw new Error(`origin has no URL in ${root}`);
-  return { root, remoteUrl: canonicalizeRemote(remote) };
+  return { root, remoteUrl: canonicalRepositoryUrl(remote) };
 }
 
 export async function validateBranchName(repoRoot: string, branch: string): Promise<void> {
@@ -67,10 +86,41 @@ export type CreateWorktreeInput = {
   baseSha: string;
 };
 
-export async function createIssueWorktree(input: CreateWorktreeInput): Promise<string> {
-  if (!/^[A-Z][A-Z0-9]+-\d+$/.test(input.issueIdentifier)) {
-    throw new Error(`invalid Linear issue identifier: ${input.issueIdentifier}`);
+export type RestoreWorktreeInput = Omit<CreateWorktreeInput, "baseBranch">;
+
+function validateIssueIdentifier(issueIdentifier: string): void {
+  if (!/^[A-Z][A-Z0-9]+-\d+$/.test(issueIdentifier)) {
+    throw new Error(`invalid Linear issue identifier: ${issueIdentifier}`);
   }
+}
+
+function issueWorktreePath(worktreeRoot: string, issueIdentifier: string): string {
+  mkdirSync(path.resolve(worktreeRoot), { recursive: true, mode: 0o700 });
+  const root = realpathSync(path.resolve(worktreeRoot));
+  const worktree = path.resolve(root, issueIdentifier);
+  if (path.dirname(worktree) !== root) throw new Error(`worktree escaped WORKTREE_ROOT: ${worktree}`);
+  if (statSync(worktree, { throwIfNoEntry: false })) throw new Error(`worktree path already exists: ${worktree}`);
+  return worktree;
+}
+
+async function requireFullCommit(repoRoot: string, candidate: string): Promise<string> {
+  const resolved = (
+    await run(["git", "rev-parse", "--verify", `${candidate}^{commit}`], repoRoot)
+  ).stdout.trim();
+  if (resolved !== candidate) throw new Error(`base SHA must be a full commit ID: ${candidate}`);
+  return resolved;
+}
+
+async function remoteBranchExists(repoRoot: string, branch: string): Promise<boolean> {
+  return (await run(
+    ["git", "ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${branch}`],
+    repoRoot,
+    [0, 2],
+  )).exitCode === 0;
+}
+
+export async function createIssueWorktree(input: CreateWorktreeInput): Promise<string> {
+  validateIssueIdentifier(input.issueIdentifier);
   await validateBranchName(input.repoRoot, input.branch);
   await validateBranchName(input.repoRoot, input.baseBranch);
   const branchExists = await run(
@@ -79,26 +129,45 @@ export async function createIssueWorktree(input: CreateWorktreeInput): Promise<s
     [0, 1],
   );
   if (branchExists.exitCode === 0) throw new Error(`branch already exists: ${input.branch}`);
-  const remoteBranchExists = await run(
-    ["git", "ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${input.branch}`],
-    input.repoRoot,
-    [0, 2],
-  );
-  if (remoteBranchExists.exitCode === 0) throw new Error(`remote branch already exists: ${input.branch}`);
-  const baseSha = (
-    await run(["git", "rev-parse", "--verify", `${input.baseSha}^{commit}`], input.repoRoot)
-  ).stdout.trim();
-  if (baseSha !== input.baseSha) throw new Error(`base SHA must be a full commit ID: ${input.baseSha}`);
-
-  mkdirSync(path.resolve(input.worktreeRoot), { recursive: true, mode: 0o700 });
-  const root = realpathSync(path.resolve(input.worktreeRoot));
-  const worktree = path.resolve(root, input.issueIdentifier);
-  if (path.dirname(worktree) !== root) throw new Error(`worktree escaped WORKTREE_ROOT: ${worktree}`);
-  if (statSync(worktree, { throwIfNoEntry: false })) throw new Error(`worktree path already exists: ${worktree}`);
+  if (await remoteBranchExists(input.repoRoot, input.branch)) {
+    throw new Error(`remote branch already exists: ${input.branch}`);
+  }
+  const baseSha = await requireFullCommit(input.repoRoot, input.baseSha);
+  const worktree = issueWorktreePath(input.worktreeRoot, input.issueIdentifier);
 
   await run([
     "git", "worktree", "add", "--lock", "--reason", `Linear ${input.issueIdentifier}`,
     "-b", input.branch, worktree, baseSha,
+  ], input.repoRoot);
+  return worktree;
+}
+
+export async function restoreIssueWorktree(input: RestoreWorktreeInput): Promise<string> {
+  validateIssueIdentifier(input.issueIdentifier);
+  await validateBranchName(input.repoRoot, input.branch);
+  const baseSha = await requireFullCommit(input.repoRoot, input.baseSha);
+  const branchRef = `refs/heads/${input.branch}`;
+  const branchExists = await run(
+    ["git", "show-ref", "--verify", "--quiet", branchRef],
+    input.repoRoot,
+    [0, 1],
+  );
+  if (branchExists.exitCode !== 0) throw new Error(`branch does not exist: ${input.branch}`);
+  const branchSha = (await run(["git", "rev-parse", "--verify", `${branchRef}^{commit}`], input.repoRoot)).stdout.trim();
+  if (branchSha !== baseSha) {
+    throw new Error(`branch ${input.branch} does not match stored base SHA: expected ${baseSha}, got ${branchSha}`);
+  }
+  if (await remoteBranchExists(input.repoRoot, input.branch)) {
+    throw new Error(`remote branch already exists: ${input.branch}`);
+  }
+  const worktreeList = (await run(["git", "worktree", "list", "--porcelain"], input.repoRoot)).stdout;
+  if (worktreeList.split("\n\n").some((entry) => entry.split("\n").includes(`branch ${branchRef}`))) {
+    throw new Error(`branch is already checked out in a worktree: ${input.branch}`);
+  }
+  const worktree = issueWorktreePath(input.worktreeRoot, input.issueIdentifier);
+  await run([
+    "git", "worktree", "add", "--lock", "--reason", `Linear ${input.issueIdentifier}`,
+    worktree, input.branch,
   ], input.repoRoot);
   return worktree;
 }
@@ -191,6 +260,7 @@ const PullRequestSchema = z.object({
   state: z.string(),
   isDraft: z.boolean(),
   headRefName: z.string(),
+  headRefOid: z.string().min(1),
   baseRefName: z.string(),
   url: z.string().url(),
   mergedAt: z.string().nullable().optional(),
@@ -201,7 +271,7 @@ export type PullRequest = z.infer<typeof PullRequestSchema>;
 export async function listPullRequests(repoRoot: string, branch: string, baseBranch: string): Promise<PullRequest[]> {
   const result = await run([
     "gh", "pr", "list", "--head", branch, "--base", baseBranch, "--state", "all",
-    "--json", "number,state,isDraft,headRefName,baseRefName,url,mergedAt",
+    "--json", "number,state,isDraft,headRefName,headRefOid,baseRefName,url,mergedAt",
   ], repoRoot);
   return z.array(PullRequestSchema).parse(JSON.parse(result.stdout));
 }
@@ -224,11 +294,30 @@ export async function createDraftPullRequest(input: CreatePullRequestInput): Pro
 export async function getPullRequest(repoRoot: string, number: number): Promise<PullRequest> {
   const result = await run([
     "gh", "pr", "view", String(number),
-    "--json", "number,state,isDraft,headRefName,baseRefName,url,mergedAt",
+    "--json", "number,state,isDraft,headRefName,headRefOid,baseRefName,url,mergedAt",
   ], repoRoot);
   return PullRequestSchema.parse(JSON.parse(result.stdout));
 }
 
-export async function markPullRequestReady(repoRoot: string, number: number): Promise<void> {
+export async function validatePullRequestHead(
+  repoRoot: string,
+  number: number,
+  implementationCommit: string,
+): Promise<PullRequest> {
+  const pullRequest = await getPullRequest(repoRoot, number);
+  if (pullRequest.headRefOid !== implementationCommit) {
+    throw new Error(
+      `pull request #${number} head changed: expected ${implementationCommit}, got ${pullRequest.headRefOid}`,
+    );
+  }
+  return pullRequest;
+}
+
+export async function markPullRequestReady(
+  repoRoot: string,
+  number: number,
+  implementationCommit: string,
+): Promise<void> {
+  await validatePullRequestHead(repoRoot, number, implementationCommit);
   await run(["gh", "pr", "ready", String(number)], repoRoot);
 }

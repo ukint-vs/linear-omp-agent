@@ -1,6 +1,6 @@
 ---
 name: spec-drift
-description: Compare the Linear implementation issue, linked repository specifications, ADRs, and current code to classify stale code assumptions versus conflicting canonical documents without changing any file.
+description: Compare the Linear implementation issue, caller-validated repository specifications, ADRs, and current code to classify stale code assumptions versus conflicting canonical documents without changing any file.
 ---
 
 # Spec drift
@@ -13,24 +13,29 @@ resolution that the sources do not state.
 ## Inputs and source boundaries
 
 Read the issue execution context supplied by `issue-preflight`, including the issue
-identifier, description, acceptance criteria, verification commands, linked
-specification paths, and linked ADR paths. Read each supplied repository-relative
-Markdown path and the relevant current-code and test lines in the worktree. Use only
-paths that the caller has already validated as inside the worktree; do not discover or
-adopt an unrelated document as a new requirement.
+identifier, description, acceptance criteria, verification commands, the complete
+caller-validated `specPaths` allowlist, and any ADR designations supplied by that
+caller. Read exactly those repository-relative Markdown paths and the relevant
+current-code and test lines in the worktree. Do not extract additional paths, follow
+links or references to other documents, search or glob for specifications or ADRs, or
+adopt an unrelated document as a new requirement. A supplied path that the caller
+identifies as an ADR is canonical regardless of its directory; use that caller role
+rather than a `docs/adr` prefix. Invalid paths from the issue's `Specification` field
+are not caller-validated inputs: `issue-preflight` reports them against the issue
+URL's `Specification` field at line `1` and excludes them from `specPaths`.
 
 Treat sources as follows:
 
 - The Linear issue is the canonical statement of the requested outcome, scope,
   acceptance criteria, and verification contract.
-- A linked file under `docs/specs` is canonical for the product or feature
-  requirements it defines.
-- A linked ADR under `docs/adr` is canonical for an architectural decision and its
-  stated constraints. If an ADR explicitly supersedes an older decision, record that
-  relationship and do not treat the superseded text as an active contradiction.
+- Each caller-validated path is canonical for the document role supplied by the issue
+  or caller. A path identified as an ADR is canonical for its architectural decision
+  and stated constraints regardless of directory; use that role, not a directory
+  prefix, to determine whether it is an ADR. If an ADR explicitly supersedes an older
+  decision, record that relationship and do not treat the superseded text as an active
+  contradiction.
 - Current code, tests, comments, generated files, and branch history are observations
-  of implementation state, never authority over the issue, a specification, or an
-  ADR.
+  of implementation state, never authority over the issue, a specification, or an ADR.
 
 Do not invent a hierarchy between canonical documents. Explicit supersession language
 is evidence; recency, filename order, or a guessed owner is not. When two active
@@ -51,7 +56,7 @@ assumptions no longer describe current `main` or the requested work is already p
 Typical evidence includes:
 
 - the issue names a symbol, path, API, or flow that current code moved or removed while
-  the linked canonical documents remain consistent;
+  the caller-validated canonical documents remain consistent;
 - current `main` already satisfies the issue's requested behavior and acceptance
   criteria, so executing it again would duplicate landed work; or
 - the issue is based on an older repository shape and its stated verification or
@@ -79,7 +84,8 @@ Every material conclusion must be backed by at least two precise observations wh
 possible: both contradictory canonical passages for `SPEC_CONFLICT`, or the relevant
 canonical passage plus the current-code observation for `STALE`. Cite repository files
 with worktree-relative POSIX paths and one-based line numbers. For a Linear field that
-has no file line, cite its stable issue URL and field name in `path`, use line `1`, and
+has no file line, cite its stable issue URL plus the field as `<issue URL>#<field>` in
+`path` (use `#Specification` for an invalid Specification path), use line `1`, and
 explain the field in `detail`. Do not cite a directory, a whole document without a
 line, a guessed line, or an uninspected path.
 
@@ -99,8 +105,9 @@ commentary, or code fence. The object has exactly these top-level keys:
 - `summary`: a concise nonempty explanation of the conclusion.
 - `evidence`: an array of objects with only `path`, positive integer `line`, and
   nonempty `detail`.
-- `specPaths`: each inspected repository-relative specification or ADR path once, in
-  stable order. Do not include unvalidated paths or duplicate entries.
+- `specPaths`: exactly the caller-validated repository-relative paths supplied to this
+  skill, once each in stable order. Do not include invalid or unvalidated paths,
+  duplicate entries, or documents discovered through links or source search.
 - `assumptions`: only explicit, unresolved assumptions needed to interpret the
   evidence; use an empty array when none remain. Never turn a guess into an
   assumption that changes the classification.

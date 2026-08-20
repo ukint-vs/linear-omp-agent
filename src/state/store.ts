@@ -95,6 +95,12 @@ export class RunClaimConflictError extends Error {
 export type BridgeStore = {
   claimRun(input: ClaimRunInput): ClaimRunResult;
   transition(issueId: string, expected: RunState[], next: RunState, patch?: RunPatch): RunRecord;
+  compareAndSetLastError(
+    issueId: string,
+    state: RunState,
+    expectedLastError: string | null,
+    nextLastError: string | null,
+  ): RunRecord | undefined;
   getByIssueId(issueId: string): RunRecord | undefined;
   getBySessionId(sessionId: string): RunRecord | undefined;
   listNonTerminal(): RunRecord[];
@@ -265,12 +271,21 @@ export function openBridgeStore(filePath: string): BridgeStore {
       if (patch.lastError !== undefined) append("last_error", patch.lastError);
 
       const expectedMarks = expected.map(() => "?").join(",");
-      const result = db.query(`UPDATE runs SET ${assignments.join(", ")} WHERE linear_issue_id = ? AND state IN (${expectedMarks})`)
-        .run(...values, issueId, ...expected);
-      if (result.changes !== 1) throw new StaleRunTransitionError(issueId, expected, next);
-      const record = getByIssueId(issueId);
-      if (!record) throw new Error(`transitioned run ${issueId} disappeared`);
+      const row = db.query<RunRow, Array<string | number | null>>(
+        `UPDATE runs SET ${assignments.join(", ")} WHERE linear_issue_id = ? AND state IN (${expectedMarks}) RETURNING *`,
+      ).get(...values, issueId, ...expected);
+      const record = toRecord(row);
+      if (!record) throw new StaleRunTransitionError(issueId, expected, next);
       return record;
+    },
+
+    compareAndSetLastError(issueId, state, expectedLastError, nextLastError) {
+      return toRecord(db.query<RunRow, [string | null, string, string, RunState, string | null]>(
+        `UPDATE runs
+         SET last_error = ?, updated_at = ?
+         WHERE linear_issue_id = ? AND state = ? AND last_error IS ?
+         RETURNING *`,
+      ).get(nextLastError, new Date().toISOString(), issueId, state, expectedLastError));
     },
 
     getByIssueId,
