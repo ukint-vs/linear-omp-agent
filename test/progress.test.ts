@@ -1,20 +1,20 @@
 import assert from "node:assert/strict";
-import { afterEach, before, test } from "node:test";
-import type { AgentActivityContent } from "../src/linear.js";
+import { afterEach, beforeAll, test } from "bun:test";
+import type { AgentActivityContent } from "../src/linear/api.js";
 
-before(() => {
+beforeAll(() => {
   process.env.LINEAR_CLIENT_ID = "client";
   process.env.LINEAR_CLIENT_SECRET = "secret";
   process.env.LINEAR_WEBHOOK_SECRET = "webhook";
   process.env.LINEAR_REDIRECT_URI = "https://example.com/linear/oauth/callback";
   process.env.BASE_URL = "https://example.com";
-  process.env.PI_WORKDIR = "/tmp";
+  process.env.REPO_ROOT = "/tmp";
 });
 
 afterEach(() => {
-  delete process.env.PI_PROGRESS_DEBOUNCE_MS;
-  delete process.env.PI_PROGRESS_HEARTBEAT_MS;
-  delete process.env.PI_PROGRESS_LONG_TOOL_MS;
+  delete process.env.OMP_PROGRESS_DEBOUNCE_MS;
+  delete process.env.OMP_PROGRESS_HEARTBEAT_MS;
+  delete process.env.OMP_PROGRESS_LONG_TOOL_MS;
 });
 
 function sleep(ms: number): Promise<void> {
@@ -87,12 +87,12 @@ test("failed sends do not update dedupe state", async () => {
 });
 
 test("turn_start and message_end create no progress", async () => {
-  const { ProgressReporter, handleSdkEvent } = await progressModule();
+  const { ProgressReporter, handleOmpEvent } = await progressModule();
   const { sent, send } = sentCollector();
   const reporter = new ProgressReporter({ agentSessionId: "session", debounceMs: 1, send });
 
-  handleSdkEvent({ type: "turn_start" } as never, reporter);
-  handleSdkEvent({ type: "message_end" } as never, reporter);
+  handleOmpEvent({ type: "turn_start" } as never, reporter);
+  handleOmpEvent({ type: "message_end" } as never, reporter);
   await reporter.flush();
 
   assert.equal(sent.length, 0);
@@ -102,7 +102,7 @@ test("toolProgressText formats known tools safely", async () => {
   const { toolProgressText } = await progressModule();
 
   assert.equal(toolProgressText("bash", { command: "npm run typecheck" }), "Running bash: npm run typecheck");
-  assert.equal(toolProgressText("read", { path: "src/pi-runner.ts" }), "Running read: src/pi-runner.ts");
+  assert.equal(toolProgressText("read", { path: "src/omp/runner.ts" }), "Running read: src/omp/runner.ts");
   assert.equal(toolProgressText("write", { path: "README.md", content: "SECRET=abc" }), "Running write: README.md");
   assert.equal(toolProgressText("edit", { path: "src/config.ts", oldText: "TOKEN=abc", newText: "TOKEN=def" }), "Running edit: src/config.ts");
   assert.equal(toolProgressText("ls", {}), "Running ls: .");
@@ -114,6 +114,19 @@ test("toolProgressText formats known tools safely", async () => {
   assert.equal(toolProgressText("web_search", { queries: ["Linear agent progress API"] }), "Running web_search: Linear agent progress API");
   assert.equal(toolProgressText("fetch_content", { url: "https://linear.app/developers/agent-interaction" }), "Running fetch_content: https://linear.app/developers/agent-interaction");
   assert.equal(toolProgressText("fetch_content", { urls: ["https://example.com/a?token=abc"] }), "Running fetch_content: https://example.com/a?token=redacted");
+});
+
+test("redact and toolProgressText remove URL fragment secrets", async () => {
+  const { redact, toolProgressText } = await progressModule();
+  const url = "https://example.com/path?ok=1#access_token=fragment-secret";
+
+  const redacted = redact(`Opening ${url}`);
+  const toolDisplay = toolProgressText("fetch_content", { url });
+
+  assert.equal(redacted, "Opening https://example.com/path?ok=1");
+  assert.equal(toolDisplay, "Running fetch_content: https://example.com/path?ok=1");
+  assert.equal(redacted.includes("fragment-secret"), false);
+  assert.equal(toolDisplay.includes("fragment-secret"), false);
 });
 
 test("toolProgressText does not leak write or edit content", async () => {
@@ -244,7 +257,7 @@ test("failed tools still report an adjustment message", async () => {
 
   assert.deepEqual(sent, [
     { type: "thought", body: "Running bash: npm test" },
-    { type: "thought", body: "bash reported an error; Pi is adjusting." },
+    { type: "thought", body: "bash reported an error; OMP is adjusting." },
   ]);
 });
 
@@ -311,29 +324,29 @@ test("completion uses redacted truncated start display and ignores result", asyn
 });
 
 test("tool_execution_start reports sanitized useful progress", async () => {
-  const { ProgressReporter, handleSdkEvent } = await progressModule();
+  const { ProgressReporter, handleOmpEvent } = await progressModule();
   const { sent, send } = sentCollector();
   const reporter = new ProgressReporter({ agentSessionId: "session", debounceMs: 1, send });
 
-  handleSdkEvent({ type: "tool_execution_start", toolCallId: "call-1", toolName: "bash", args: { command: "echo TOKEN=abc123" } } as never, reporter);
+  handleOmpEvent({ type: "tool_execution_start", toolCallId: "call-1", toolName: "bash", args: { command: "echo TOKEN=abc123" } } as never, reporter);
   await reporter.flush();
 
   assert.deepEqual(sent, [{ type: "thought", body: "Running bash: echo TOKEN=[redacted]" }]);
 });
 
 test("tool_execution_end reports slow completion and tool_execution_update is a no-op", async () => {
-  const { ProgressReporter, handleSdkEvent } = await progressModule();
+  const { ProgressReporter, handleOmpEvent } = await progressModule();
   const { sent, send } = sentCollector();
   let now = 0;
   const reporter = new ProgressReporter({ agentSessionId: "session", debounceMs: 1, longToolMs: 30_000, nowMs: () => now, send });
 
-  handleSdkEvent({ type: "tool_execution_start", toolCallId: "call-1", toolName: "bash", args: { command: "npm test" } } as never, reporter);
+  handleOmpEvent({ type: "tool_execution_start", toolCallId: "call-1", toolName: "bash", args: { command: "npm test" } } as never, reporter);
   await reporter.flush();
-  handleSdkEvent({ type: "tool_execution_update", toolCallId: "call-1", toolName: "bash", args: {}, partialResult: "secret result" } as never, reporter);
+  handleOmpEvent({ type: "tool_execution_update", toolCallId: "call-1", toolName: "bash", args: {}, partialResult: "secret result" } as never, reporter);
   await reporter.flush();
   now = 31_000;
-  handleSdkEvent({ type: "tool_execution_end", toolCallId: "call-1", toolName: "bash", result: "secret result", isError: false } as never, reporter);
-  handleSdkEvent({ type: "message_end" } as never, reporter);
+  handleOmpEvent({ type: "tool_execution_end", toolCallId: "call-1", toolName: "bash", result: "secret result", isError: false } as never, reporter);
+  handleOmpEvent({ type: "message_end" } as never, reporter);
   await reporter.flush();
 
   assert.deepEqual(sent, [
@@ -342,7 +355,7 @@ test("tool_execution_end reports slow completion and tool_execution_update is a 
   ]);
 });
 
-test("action redacts and truncates progress", async () => {
+test("action sends a redacted truncated action activity", async () => {
   const { ProgressReporter } = await progressModule();
   const { sent, send } = sentCollector();
   const reporter = new ProgressReporter({ agentSessionId: "session", debounceMs: 1, send });
@@ -350,10 +363,44 @@ test("action redacts and truncates progress", async () => {
   reporter.action("Running bash", `Bearer abcdefghijklmnopqrstuvwxyz ${"x".repeat(300)}`);
   await reporter.flush();
 
-  const body = sent[0]?.type === "thought" ? sent[0].body : "";
-  assert.match(body, /Bearer \[redacted\]/);
-  assert.equal(body.includes("abcdefghijklmnopqrstuvwxyz"), false);
-  assert.equal(body.length, 220);
+  assert.equal(sent[0]?.type, "action");
+  if (sent[0]?.type !== "action") return;
+  assert.equal(sent[0].action, "Running bash");
+  assert.match(sent[0].parameter, /Bearer \[redacted\]/);
+  assert.equal(sent[0].parameter.includes("abcdefghijklmnopqrstuvwxyz"), false);
+  assert.equal(sent[0].parameter.length, 220);
+});
+
+test("action redacts its label before deduplication", async () => {
+  const { ProgressReporter } = await progressModule();
+  const { sent, send } = sentCollector();
+  const reporter = new ProgressReporter({ agentSessionId: "session", debounceMs: 1, send });
+
+  reporter.action("Deploy TOKEN=first-secret", "release");
+  await reporter.flush();
+  reporter.action("Deploy TOKEN=second-secret", "release");
+  await reporter.flush();
+
+  assert.deepEqual(sent, [{
+    type: "action",
+    action: "Deploy TOKEN=[redacted]",
+    parameter: "release",
+  }]);
+});
+
+test("action truncates an oversized label without changing activity type", async () => {
+  const { ProgressReporter } = await progressModule();
+  const { sent, send } = sentCollector();
+  const reporter = new ProgressReporter({ agentSessionId: "session", debounceMs: 1, send });
+
+  reporter.action("x".repeat(300), "release");
+  await reporter.flush();
+
+  assert.equal(sent[0]?.type, "action");
+  if (sent[0]?.type !== "action") return;
+  assert.equal(sent[0].action.length, 220);
+  assert.equal(sent[0].action.endsWith("…"), true);
+  assert.equal(sent[0].parameter, "release");
 });
 
 test("heartbeat sends after quiet interval and skips when pending exists", async () => {
@@ -379,7 +426,7 @@ test("heartbeat sends after quiet interval and skips when pending exists", async
 
   assert.equal(sent.length, 3);
   assert.equal(sent[2]?.type, "thought");
-  assert.match(sent[2]?.type === "thought" ? sent[2].body : "", /Pi is still working/);
+  assert.match(sent[2]?.type === "thought" ? sent[2].body : "", /OMP is still working/);
 });
 
 test("stopHeartbeat prevents later heartbeat posts", async () => {

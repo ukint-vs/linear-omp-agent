@@ -2,21 +2,14 @@ import crypto from "node:crypto";
 import { config } from "./config.js";
 
 export function verifyLinearSignature(headerSignature: string | undefined, rawBody: Buffer): boolean {
-  if (!headerSignature) return false;
+  if (!headerSignature || !/^[0-9a-fA-F]{64}$/.test(headerSignature)) return false;
 
-  let provided: Buffer;
-  try {
-    provided = Buffer.from(headerSignature, "hex");
-  } catch {
-    return false;
-  }
-
+  const provided = Buffer.from(headerSignature, "hex");
   const computed = crypto
     .createHmac("sha256", config.LINEAR_WEBHOOK_SECRET)
     .update(rawBody)
     .digest();
 
-  if (provided.length !== computed.length) return false;
   return crypto.timingSafeEqual(provided, computed);
 }
 

@@ -1,28 +1,31 @@
 {
-  "name": "linear-pi-agent",
+  "name": "linear-omp-agent",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/server.ts",
-    "start": "node dist/server.js",
+    "dev": "bun --watch src/server.ts",
+    "start": "bun dist/server.js",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test test/**/*.test.ts",
-    "smoke:linear": "tsx src/linear-smoke.ts",
-    "smoke:webhook": "tsx src/webhook-smoke.ts"
+    "test": "bun test test",
+    "smoke:linear": "bun src/linear-smoke.ts",
+    "smoke:webhook": "bun src/webhook-smoke.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^0.80.3",
+    "@oh-my-pi/pi-coding-agent": "17.4.0",
     "dotenv": "^16.4.7",
     "express": "^4.22.2",
     "undici": "^8.7.0",
     "zod": "^3.24.1"
   },
   "devDependencies": {
+    "@types/bun": "1.3.14",
     "@types/express": "^4.17.21",
     "@types/node": "^22.10.5",
-    "tsx": "^4.23.0",
     "typescript": "^5.7.2"
+  },
+  "engines": {
+    "bun": ">=1.3.14"
   }
 }

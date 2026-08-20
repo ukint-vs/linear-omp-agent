@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
-import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent";
 import { config } from "./config.js";
-import { createAgentActivity, type AgentActivityContent } from "./linear.js";
+import { createAgentActivity, type AgentActivityContent } from "./linear/api.js";
 
 const MAX_PROGRESS_CHARS = 220;
 
@@ -48,12 +48,13 @@ function sanitizeUrlText(text: string): string {
     const url = new URL(text);
     url.username = "";
     url.password = "";
+    url.hash = "";
     for (const key of [...url.searchParams.keys()]) {
       if (isSensitiveName(key)) url.searchParams.set(key, "redacted");
     }
     return url.toString();
   } catch {
-    return text;
+    return text.replace(/#.*/, "");
   }
 }
 
@@ -191,9 +192,9 @@ export class ProgressReporter {
   private readonly logger: Pick<typeof console, "error">;
 
   constructor(private readonly options: ProgressReporterOptions) {
-    this.debounceMs = options.debounceMs ?? config.PI_PROGRESS_DEBOUNCE_MS;
-    this.heartbeatMs = options.heartbeatMs ?? config.PI_PROGRESS_HEARTBEAT_MS;
-    this.longToolMs = options.longToolMs ?? config.PI_PROGRESS_LONG_TOOL_MS;
+    this.debounceMs = options.debounceMs ?? config.OMP_PROGRESS_DEBOUNCE_MS;
+    this.heartbeatMs = options.heartbeatMs ?? config.OMP_PROGRESS_HEARTBEAT_MS;
+    this.longToolMs = options.longToolMs ?? config.OMP_PROGRESS_LONG_TOOL_MS;
     this.nowMs = options.nowMs ?? (() => performance.now());
     this.send = options.send ?? createAgentActivity;
     this.logger = options.logger ?? console;
@@ -204,8 +205,15 @@ export class ProgressReporter {
   }
 
   action(action: string, parameter: string): void {
-    const body = parameter.trim() ? `${action}: ${parameter}` : action;
-    this.queue({ type: "thought", body: truncate(body) });
+    const safeAction = truncate(action) || "Processing";
+    const safeParameter = truncate(parameter);
+    const body = safeParameter ? `${safeAction}: ${safeParameter}` : safeAction;
+    this.queue({
+      type: "action",
+      action: safeAction,
+      parameter: safeParameter,
+      body: truncate(body),
+    });
   }
 
   toolStarted(toolCallId: string, toolName: string, args: unknown): void {
@@ -221,7 +229,7 @@ export class ProgressReporter {
     if (isError) {
       this.queue({
         type: "thought",
-        body: `${toolName} reported an error; Pi is adjusting.`,
+        body: `${toolName} reported an error; OMP is adjusting.`,
         dedupeKey: `tool-error:${toolCallId}`,
       });
       return;
@@ -261,8 +269,7 @@ export class ProgressReporter {
     const elapsedMinutes = Math.max(1, Math.round((Date.now() - this.heartbeatStartedAt) / 60_000));
     this.queue({
       type: "thought",
-      body: `Pi is still working (${elapsedMinutes} min).`,
-      dedupeKey: `heartbeat:${elapsedMinutes}`,
+      body: `OMP is still working (${elapsedMinutes} min).`,
     });
   }
 
@@ -306,37 +313,29 @@ export class ProgressReporter {
       this.lastSentAt = Date.now();
       this.lastSentKey = update.dedupeKey;
     } catch (error) {
-      this.logger.error("failed to post pi progress", {
+      this.logger.error("failed to post OMP progress", {
         message: error instanceof Error ? error.message : String(error),
       });
     }
   }
 }
 
-export function handleSdkEvent(event: AgentSessionEvent, reporter: ProgressReporter): void {
+export function handleOmpEvent(event: AgentSessionEvent, reporter: ProgressReporter): void {
   switch (event.type) {
     case "agent_start":
-      reporter.thought("Pi is starting the coding session.");
-      break;
-    case "turn_start":
+      reporter.thought("OMP is starting the coding session.");
       break;
     case "tool_execution_start":
       reporter.toolStarted(event.toolCallId, event.toolName, event.args);
       break;
-    case "tool_execution_update":
-      break;
     case "tool_execution_end":
-      reporter.toolEnded(event.toolCallId, event.toolName, event.isError);
+      reporter.toolEnded(event.toolCallId, event.toolName, event.isError === true);
       break;
-    case "message_end":
-      break;
-    case "compaction_start":
-      reporter.thought("Pi is compacting context before continuing.");
+    case "auto_compaction_start":
+      reporter.thought("OMP is compacting context before continuing.");
       break;
     case "auto_retry_start":
-      reporter.thought(`Pi is retrying after an error (${event.attempt}/${event.maxAttempts}).`);
-      break;
-    case "queue_update":
+      reporter.thought(`OMP is retrying after an error (${event.attempt}/${event.maxAttempts}).`);
       break;
   }
 }
