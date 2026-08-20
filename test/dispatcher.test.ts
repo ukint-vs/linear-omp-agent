@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { before, test } from "node:test";
+import { beforeAll, test } from "bun:test";
 
-before(() => {
+beforeAll(() => {
   process.env.LINEAR_CLIENT_ID = "client";
   process.env.LINEAR_CLIENT_SECRET = "secret";
   process.env.LINEAR_WEBHOOK_SECRET = "webhook";

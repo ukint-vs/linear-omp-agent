@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { afterEach, before, test } from "node:test";
+import { afterEach, beforeAll, test } from "bun:test";
 import type { AgentActivityContent } from "../src/linear/api.js";
 
-before(() => {
+beforeAll(() => {
   process.env.LINEAR_CLIENT_ID = "client";
   process.env.LINEAR_CLIENT_SECRET = "secret";
   process.env.LINEAR_WEBHOOK_SECRET = "webhook";

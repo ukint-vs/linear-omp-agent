@@ -124,7 +124,6 @@ type FakeSessionControl = {
   session: OmpImplementationSession;
   promptStarted: Promise<void>;
   disposeFinished: Promise<void>;
-  followUps: string[];
   emit(event: AgentSessionEvent): void;
   readonly promptText: string;
   readonly disposed: boolean;
@@ -145,7 +144,6 @@ function fakeSession(root: string, options: FakeSessionOptions = {}): FakeSessio
   const listeners = new Set<(event: AgentSessionEvent) => void>();
   const promptStarted = deferred<void>();
   const disposeFinished = deferred<void>();
-  const followUps: string[] = [];
   let promptText = "";
   let disposed = false;
   let streaming = true;
@@ -174,9 +172,6 @@ function fakeSession(root: string, options: FakeSessionOptions = {}): FakeSessio
       promptStarted.resolve();
       await options.onPrompt?.(control);
     },
-    async followUp(prompt: string) {
-      followUps.push(prompt);
-    },
     async abort() {
       abortCalls += 1;
       await options.onAbort?.(control);
@@ -195,7 +190,6 @@ function fakeSession(root: string, options: FakeSessionOptions = {}): FakeSessio
     session,
     promptStarted: promptStarted.promise,
     disposeFinished: disposeFinished.promise,
-    followUps,
     emit(event) {
       if (event.type === "agent_end" && event.isTerminal !== false) streaming = false;
       for (const listener of [...listeners]) listener(event);
@@ -257,12 +251,11 @@ test("nonterminal agent_end does not finish the run, while terminal agent_end di
   assert.equal(control.disposed, true);
 });
 
-test("persists identity and passes canonical verification when webhook description is absent", async () => {
+test("persists identity and passes the authoritative issue task and commands", async () => {
   const { OMP_IMPLEMENTATION_SKILL_COMMAND, runOmpImplementation } = await runnerModule();
   const root = worktree();
   const order: string[] = [];
   const webhook = payload();
-  delete webhook.agentSession?.issue?.description;
   const control = fakeSession(root, {
     sessionId: "omp-created-id",
     sessionFile: path.join(root, "sessions/persisted.jsonl"),
@@ -292,8 +285,9 @@ test("persists identity and passes canonical verification when webhook descripti
   assert.deepEqual(order, ["create", "persist", "prompt"]);
   assert.equal(control.promptText.startsWith(`${OMP_IMPLEMENTATION_SKILL_COMMAND} `), true);
   const promptInput = JSON.parse(control.promptText.slice(OMP_IMPLEMENTATION_SKILL_COMMAND.length + 1));
+  assert.deepEqual(promptInput.issue, webhook.agentSession?.issue);
   assert.deepEqual(promptInput.verificationCommands, ["bun test", "bun run build"]);
-  assert.equal("description" in promptInput.issue, false);
+  assert.equal(promptInput.assignedWorktree, path.resolve(root));
 });
 
 test("disposes without prompting when session identity persistence fails", async () => {
@@ -314,7 +308,7 @@ test("disposes without prompting when session identity persistence fails", async
   assert.equal(control.disposed, true);
 });
 
-test("resolves a logical session id to its persistent file before reopening", async () => {
+test("reopens a persistent session for a prompted follow-up implementation turn", async () => {
   const { runOmpImplementation } = await runnerModule();
   const root = worktree();
   const sessionDir = path.join(root, "sessions");
@@ -323,6 +317,7 @@ test("resolves a logical session id to its persistent file before reopening", as
   writeFileSync(persisted, "{}\n");
   const receivedFiles: Array<string | undefined> = [];
   const listingCalls: Array<[string, string | undefined]> = [];
+  const promptTexts: string[] = [];
 
   for (let turn = 0; turn < 2; turn += 1) {
     const control = fakeSession(root, {
@@ -337,8 +332,17 @@ test("resolves a logical session id to its persistent file before reopening", as
       receivedFiles.push(input.sessionFile);
       return control.session;
     };
+    const turnPayload: AgentSessionWebhook = turn === 0
+      ? payload("linear-reopen")
+      : {
+        ...payload("linear-reopen"),
+        action: "prompted",
+        agentActivity: {
+          content: { type: "prompt", body: "Continue the implementation turn." },
+        },
+      };
 
-    const result = await runOmpImplementation(payload("linear-reopen"), root, {
+    const result = await runOmpImplementation(turnPayload, root, {
       ...options(root, control),
       sessionId: "omp-persisted-id",
       listSessions: async (cwd, directory) => {
@@ -347,6 +351,7 @@ test("resolves a logical session id to its persistent file before reopening", as
       },
       createSession,
     });
+    promptTexts.push(control.promptText);
     assert.equal(result.summary, `Turn ${turn + 1}`);
     assert.equal(control.disposed, true);
   }
@@ -356,6 +361,8 @@ test("resolves a logical session id to its persistent file before reopening", as
     [realpathSync(root), realpathSync(sessionDir)],
     [realpathSync(root), realpathSync(sessionDir)],
   ]);
+  assert.equal(promptTexts.length, 2);
+  assert.match(promptTexts[1]!, /Continue the implementation turn/);
 });
 
 test("rejects unresolved logical session ids before opening a session", async () => {
@@ -420,21 +427,6 @@ test("rejects unresolved logical session ids before opening a session", async ()
   }
 });
 
-test("routes follow-ups through the active session's native followUp method", async () => {
-  const { queueOmpFollowUp, runOmpImplementation } = await runnerModule();
-  const root = worktree();
-  const webhook = payload();
-  const control = fakeSession(root);
-  const pending = runOmpImplementation(webhook, root, options(root, control));
-  await control.promptStarted;
-
-  assert.equal(await queueOmpFollowUp(webhook.agentSession?.id ?? "", "Continue with the approved choice."), true);
-  assert.deepEqual(control.followUps, ["Continue with the approved choice."]);
-
-  control.emit(yieldEvent(implemented()));
-  control.emit(agentEnd(true));
-  await pending;
-});
 
 test("disposes an active session even when native cancellation rejects", async () => {
   const { abortOmpSession, runOmpImplementation } = await runnerModule();

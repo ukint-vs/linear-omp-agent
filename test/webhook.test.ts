@@ -159,7 +159,7 @@ test("acknowledges a valid signed Agent Session event without starting execution
     assert.deepEqual(response.json, { ok: true, accepted: true });
   }));
 
-test("acknowledges and dispatches a valid Issue event without awaiting lifecycle work", () =>
+test("acknowledges a signed Issue event before observer work completes", () =>
   withServer(async (_postWebhook, createWebhookHandler) => {
     let received: IssueWebhookPayload | undefined;
     const lifecycleWork = new Promise<void>(() => {});

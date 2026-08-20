@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { mkdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -20,32 +19,6 @@ import type { AgentSessionWebhook } from "../execution/dispatcher.js";
 
 export const MAX_LINEAR_BODY_CHARS = 8_000;
 export const OMP_IMPLEMENTATION_SKILL_COMMAND = "/skill:implement-issue";
-export const OMP_VERIFICATION_SKILL_COMMAND = "/skill:verify-pr";
-export const OMP_VERIFICATION_TOOL_NAMES = ["read", "grep", "glob", "lsp"] as const;
-
-export const OMP_VERIFICATION_OUTPUT_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["classification", "summary", "evidence"],
-  properties: {
-    classification: { type: "string", enum: ["PASS", "FAIL"] },
-    summary: { type: "string", minLength: 1 },
-    evidence: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["path", "line", "detail"],
-        properties: {
-          path: { type: "string", minLength: 1 },
-          line: { type: "integer", minimum: 1 },
-          detail: { type: "string", minLength: 1 },
-        },
-      },
-      minItems: 1,
-    },
-  },
-} as const;
 
 export const OMP_IMPLEMENTATION_OUTPUT_SCHEMA = {
   type: "object",
@@ -83,6 +56,7 @@ export const OMP_IMPLEMENTATION_OUTPUT_SCHEMA = {
     },
   },
 } as const;
+
 
 const verificationSchema = z.object({
   command: z.string().trim().min(1),
@@ -140,25 +114,6 @@ export const ompImplementationResultSchema = z.object({
     });
   }
 });
-const ompVerificationEvidenceSchema = z.object({
-  path: z.string().trim().min(1),
-  line: z.number().int().positive(),
-  detail: z.string().trim().min(1),
-}).strict();
-
-export const ompVerificationResultSchema = z.object({
-  classification: z.enum(["PASS", "FAIL"]),
-  summary: z.string().trim().min(1),
-  evidence: z.array(ompVerificationEvidenceSchema),
-}).strict().superRefine((result, context) => {
-  if (result.evidence.length === 0) {
-    context.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["evidence"],
-      message: `${result.classification} requires verification evidence`,
-    });
-  }
-});
 
 export type OmpImplementationResult = z.infer<typeof ompImplementationResultSchema>;
 export type OmpSessionIdentity = { sessionId: string; sessionFile: string };
@@ -167,7 +122,6 @@ export type OmpImplementationSession = Pick<
   AgentSession,
   | "abort"
   | "dispose"
-  | "followUp"
   | "isStreaming"
   | "promptCustomMessage"
   | "sessionFile"
@@ -197,52 +151,6 @@ export type RunOmpImplementationOptions = {
   sessionDir?: string;
   /** Test seam for delayed progress delivery. */
   reporter?: ProgressReporter;
-};
-export type OmpVerificationResult = z.infer<typeof ompVerificationResultSchema>;
-
-export type OmpVerificationIssue = {
-  id: string;
-  identifier: string;
-  title: string;
-  url: string;
-  description: string | null;
-};
-
-export type OmpVerificationSession = Pick<
-  AgentSession,
-  "abort" | "dispose" | "isStreaming" | "promptCustomMessage" | "skills" | "subscribe"
->;
-
-export type OmpVerificationSessionFactory = (input: {
-  worktreePath: string;
-  sessionDir: string;
-  sessionFile: string;
-}) => Promise<OmpVerificationSession>;
-
-export type OmpVerificationCommandResult = {
-  exitCode: number;
-};
-
-export type OmpVerificationCommandRunner = (input: {
-  command: string;
-  cwd: string;
-  signal: AbortSignal;
-  deadline: number;
-}) => Promise<OmpVerificationCommandResult>;
-
-export type RunOmpVerificationInput = {
-  issue: OmpVerificationIssue;
-  worktreePath: string;
-  baseBranch: string;
-  verificationCommands: readonly string[];
-  sessionDir?: string;
-  timeoutMs?: number;
-  /** Test seam; production always creates a fresh, file-backed OMP session. */
-  createSession?: OmpVerificationSessionFactory;
-  /** Test seam; production executes the exact commands in the assigned worktree. */
-  runVerificationCommand?: OmpVerificationCommandRunner;
-  /** Cancels setup, command reruns, or prompting while preserving bounded cleanup. */
-  signal?: AbortSignal;
 };
 
 type ManagedSession = {
@@ -336,26 +244,6 @@ function failedImplementationResult(error: unknown): OmpImplementationResult {
   };
 }
 
-function failedVerificationResult(error: unknown): OmpVerificationResult {
-  const message = redact(errorMessage(error).trim() || "OMP verification failed");
-  return {
-    classification: "FAIL",
-    summary: message,
-    evidence: [{ path: "omp:verify-pr", line: 1, detail: message }],
-  };
-}
-
-function sanitizeVerificationResult(result: OmpVerificationResult): OmpVerificationResult {
-  return {
-    ...result,
-    summary: redact(result.summary),
-    evidence: result.evidence.map((evidence) => ({
-      ...evidence,
-      path: redact(evidence.path),
-      detail: redact(evidence.detail),
-    })),
-  };
-}
 
 function sanitizeImplementationResult(result: OmpImplementationResult): OmpImplementationResult {
   return {
@@ -462,105 +350,7 @@ async function createOmpImplementationSession(input: {
   }
 }
 
-export function buildOmpVerificationSdkOptions(
-  worktreePath: string,
-  sessionManager: SessionManager,
-  settings: Settings,
-): CreateAgentSessionOptions {
-  return {
-    cwd: worktreePath,
-    sessionManager,
-    settings,
-    agentRegistry: new AgentRegistry(),
-    hasUI: false,
-    toolNames: [...OMP_VERIFICATION_TOOL_NAMES],
-    restrictToolNames: true,
-    enableMCP: false,
-    enableLsp: true,
-    lspReadOnly: true,
-    enableIrc: false,
-    disableExtensionDiscovery: true,
-    outputSchema: OMP_VERIFICATION_OUTPUT_SCHEMA,
-    outputSchemaMode: "strict",
-    requireYieldTool: true,
-  };
-}
 
-export type OmpVerificationSessionFactoryDependencies = {
-  /** Test seam proving the production factory creates rather than opens a session manager. */
-  createSessionManager?: typeof SessionManager.create;
-  /** Test seam avoiding a provider-backed SDK session. */
-  createSdkSession?: typeof createAgentSession;
-};
-
-export async function createOmpVerificationSession(
-  input: {
-    worktreePath: string;
-    sessionDir: string;
-    sessionFile: string;
-  },
-  dependencies: OmpVerificationSessionFactoryDependencies = {},
-): Promise<OmpVerificationSession> {
-  const manager = (dependencies.createSessionManager ?? SessionManager.create)(
-    input.worktreePath,
-    input.sessionDir,
-  );
-  try {
-    await manager.ensureOnDisk();
-    const settings = await Settings.loadIsolated({
-      cwd: input.worktreePath,
-      overrides: { "secrets.enabled": true },
-    });
-    const { session } = await (dependencies.createSdkSession ?? createAgentSession)(
-      buildOmpVerificationSdkOptions(input.worktreePath, manager, settings),
-    );
-    return session;
-  } catch (error) {
-    await manager.close();
-    throw error;
-  }
-}
-
-async function runBridgeVerificationCommand(
-  input: { command: string; cwd: string; signal: AbortSignal; deadline: number },
-): Promise<OmpVerificationCommandResult> {
-  input.signal.throwIfAborted();
-  const child = Bun.spawn({
-    cmd: ["/bin/sh", "-c", input.command],
-    cwd: input.cwd,
-    stdout: "ignore",
-    stderr: "ignore",
-    detached: true,
-    signal: input.signal,
-  });
-  const terminate = () => {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      try {
-        child.kill("SIGKILL");
-      } catch {}
-    }
-  };
-  input.signal.addEventListener("abort", terminate, { once: true });
-  if (input.signal.aborted) terminate();
-  try {
-    return { exitCode: await child.exited };
-  } finally {
-    input.signal.removeEventListener("abort", terminate);
-  }
-}
-
-function verificationCommandEvidence(
-  commands: readonly string[],
-  results: readonly OmpVerificationCommandResult[],
-): OmpVerificationResult["evidence"] {
-  return results.map((result, index) => ({
-    path: "bridge:verification-command",
-    line: index + 1,
-    detail: redact(`${JSON.stringify(commands[index])} exited with code ${result.exitCode}.`),
-  }));
-}
 
 
 export function buildOmpImplementationPrompt(
@@ -578,27 +368,6 @@ export function buildOmpImplementationPrompt(
       ? (payload.agentActivity?.content?.body?.trim() || null)
       : null,
   })}`;
-}
-
-export function buildOmpVerificationPrompt(input: {
-  issue: OmpVerificationIssue;
-  worktreePath: string;
-  baseBranch: string;
-  verificationReruns?: readonly { command: string; exitCode: number }[];
-}): string {
-  return `${OMP_VERIFICATION_SKILL_COMMAND} ${JSON.stringify({
-    assignedWorktree: path.resolve(input.worktreePath),
-    comparison: `origin/${input.baseBranch}...HEAD`,
-    issue: input.issue,
-    verificationReruns: input.verificationReruns ?? [],
-  })}`;
-}
-
-export function buildOmpFollowUpPrompt(payload: AgentSessionWebhook): string {
-  return payload.agentActivity?.content?.body?.trim()
-    || payload.promptContext?.trim()
-    || payload.agentSession?.promptContext?.trim()
-    || "Continue the implementation from the existing session context.";
 }
 
 function captureStructuredYield(event: AgentSessionEvent): CapturedOutput | undefined {
@@ -855,220 +624,7 @@ export async function runOmpImplementation(
   return result ?? failedImplementationResult("OMP implementation ended without a result");
 }
 
-export async function runOmpVerification(input: RunOmpVerificationInput): Promise<OmpVerificationResult> {
-  const timeoutMs = input.timeoutMs ?? config.OMP_TIMEOUT_MS;
-  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
-    return failedVerificationResult("OMP verification timeout must be a positive integer");
-  }
-  if (!input.baseBranch.trim()) return failedVerificationResult("OMP verification base branch is required");
 
-  const operation = createOmpDeadline(
-    timeoutMs,
-    `OMP verification timed out after ${timeoutMs}ms`,
-    input.signal,
-  );
-  let session: OmpVerificationSession | undefined;
-  let createSessionPromise: Promise<OmpVerificationSession> | undefined;
-  let unsubscribe = () => {};
-  let result: OmpVerificationResult | undefined;
-  let commandEvidence: OmpVerificationResult["evidence"] = [];
-  const deadline = Date.now() + timeoutMs;
-  let disposePromise: Promise<void> | undefined;
-  const beginDispose = (target: OmpVerificationSession): Promise<void> => {
-    if (disposePromise) return disposePromise;
-    try {
-      disposePromise = Promise.resolve(target.dispose());
-    } catch (error) {
-      disposePromise = Promise.reject(error);
-    }
-    void disposePromise.catch(() => {});
-    return disposePromise;
-  };
-
-  try {
-    if (input.verificationCommands.length === 0) {
-      throw new Error("OMP verification requires at least one exact verification command");
-    }
-    if (input.verificationCommands.some((command) => !command.trim())) {
-      throw new Error("OMP verification commands must be nonempty");
-    }
-
-    const sessionDir = path.resolve(input.sessionDir ?? config.OMP_SESSION_DIR);
-    await operation.run(() => mkdir(sessionDir, { recursive: true, mode: 0o700 }));
-    const resolvedSessionDir = await operation.run(() => realpath(sessionDir));
-    const resolvedWorktreePath = await operation.run(() => realpath(input.worktreePath));
-    const runCommand = input.runVerificationCommand ?? runBridgeVerificationCommand;
-    const commandResults: OmpVerificationCommandResult[] = [];
-    for (const command of input.verificationCommands) {
-      const commandResult = await operation.run(() => runCommand({
-        command,
-        cwd: resolvedWorktreePath,
-        signal: operation.signal,
-        deadline,
-      }));
-      if (!Number.isInteger(commandResult.exitCode) || commandResult.exitCode < 0) {
-        throw new Error(`Verification command returned invalid exit code: ${commandResult.exitCode}`);
-      }
-      commandResults.push(commandResult);
-    }
-    commandEvidence = verificationCommandEvidence(input.verificationCommands, commandResults);
-    if (commandResults.some(({ exitCode }) => exitCode !== 0)) {
-      result = {
-        classification: "FAIL",
-        summary: "A bridge-controlled verification command failed.",
-        evidence: commandEvidence,
-      };
-      return result;
-    }
-
-    const sessionFile = path.join(resolvedSessionDir, `verify-pr-${randomUUID()}.jsonl`);
-    const createSession = input.createSession ?? createOmpVerificationSession;
-    createSessionPromise = Promise.resolve().then(() => createSession({
-      worktreePath: resolvedWorktreePath,
-      sessionDir: resolvedSessionDir,
-      sessionFile,
-    }));
-    session = await operation.run(() => createSessionPromise!);
-
-    let output: CapturedOutput | undefined;
-    let resolveTerminal!: () => void;
-    const terminal = new Promise<void>((resolve) => {
-      resolveTerminal = resolve;
-    });
-    unsubscribe = session.subscribe((event) => {
-      output = captureStructuredYield(event) ?? output;
-      if (event.type === "agent_end" && event.isTerminal !== false) resolveTerminal();
-    });
-
-    const prompt = buildOmpVerificationPrompt({
-      issue: input.issue,
-      worktreePath: resolvedWorktreePath,
-      baseBranch: input.baseBranch,
-      verificationReruns: input.verificationCommands.map((command, index) => ({
-        command,
-        exitCode: commandResults[index]!.exitCode,
-      })),
-    });
-    const invocation = parseSkillInvocation(prompt);
-    if (invocation?.name !== "verify-pr") throw new Error("Invalid OMP verification skill invocation");
-    const skill = session.skills.find((candidate) => candidate.name === invocation.name);
-    if (!skill) throw new Error("Required OMP skill verify-pr was not discovered in the worktree");
-    const built = await operation.run(() => buildSkillPromptMessage(skill, invocation.args, "user"));
-
-    await operation.run(() => session!.promptCustomMessage(
-      {
-        customType: SKILL_PROMPT_MESSAGE_TYPE,
-        content: built.message,
-        display: true,
-        details: built.details,
-        attribution: "user",
-      },
-      { streamingBehavior: "followUp", queueChipText: prompt },
-    ).then(() => terminal));
-
-    if (output?.error) throw new Error(output.error);
-    if (!("data" in (output ?? {}))) throw new Error("OMP verification completed without structured output");
-    const parsed = ompVerificationResultSchema.safeParse(output?.data);
-    if (parsed.success) {
-      const sanitized = sanitizeVerificationResult(parsed.data);
-      result = { ...sanitized, evidence: [...sanitized.evidence, ...commandEvidence] };
-    } else {
-      const invalid = failedVerificationResult(`Invalid OMP verification result: ${parsed.error.message}`);
-      result = { ...invalid, evidence: [...invalid.evidence, ...commandEvidence] };
-    }
-  } catch (error) {
-    const failed = failedVerificationResult(error);
-    result = { ...failed, evidence: [...failed.evidence, ...commandEvidence] };
-  } finally {
-    operation.close();
-    const cleanupErrors: string[] = [];
-    let quiescenceError: OmpNotQuiescedError | undefined;
-    try {
-      unsubscribe();
-    } catch (error) {
-      cleanupErrors.push(`OMP verification subscription cleanup failed: ${errorMessage(error)}`);
-    }
-
-    if (session) {
-      if (session.isStreaming && result?.classification === "FAIL") {
-        const abortDeadline = createOmpDeadline(
-          cleanupTimeoutMs(timeoutMs),
-          `OMP verification abort timed out after ${cleanupTimeoutMs(timeoutMs)}ms`,
-        );
-        try {
-          await abortDeadline.run(() => session!.abort());
-        } catch (error) {
-          if (input.signal?.aborted && error instanceof OmpDeadlineError) {
-            quiescenceError = new OmpNotQuiescedError(error.message);
-          }
-          cleanupErrors.push(`OMP verification abort failed: ${errorMessage(error)}`);
-        } finally {
-          abortDeadline.close();
-        }
-      }
-
-      const disposeDeadline = createOmpDeadline(
-        cleanupTimeoutMs(timeoutMs),
-        `OMP verification dispose timed out after ${cleanupTimeoutMs(timeoutMs)}ms`,
-      );
-      const disposing = beginDispose(session);
-      try {
-        await disposeDeadline.run(() => disposing);
-      } catch (error) {
-        if (input.signal?.aborted && error instanceof OmpDeadlineError) {
-          quiescenceError = new OmpNotQuiescedError(error.message);
-        }
-        cleanupErrors.push(`OMP verification dispose failed: ${errorMessage(error)}`);
-      } finally {
-        disposeDeadline.close();
-      }
-    } else if (createSessionPromise) {
-      const lateCleanup = createSessionPromise.then(
-        (created) => beginDispose(created),
-        () => undefined,
-      );
-      void lateCleanup.catch(() => {});
-      const cleanupDeadline = createOmpDeadline(
-        cleanupTimeoutMs(timeoutMs),
-        `OMP verification late-session cleanup timed out after ${cleanupTimeoutMs(timeoutMs)}ms`,
-      );
-      try {
-        await cleanupDeadline.run(() => lateCleanup);
-      } catch (error) {
-        if (input.signal?.aborted && error instanceof OmpDeadlineError) {
-          quiescenceError = new OmpNotQuiescedError(error.message);
-        }
-        if (!(error instanceof OmpDeadlineError)) {
-          cleanupErrors.push(`OMP verification dispose failed: ${errorMessage(error)}`);
-        }
-      } finally {
-        cleanupDeadline.close();
-      }
-    }
-
-    if (cleanupErrors.length) {
-      const cleanupFailure = cleanupErrors.join("; ");
-      const failure = result?.classification === "FAIL"
-        ? `${result.summary}; ${cleanupFailure}`
-        : cleanupFailure;
-      const failed = failedVerificationResult(failure);
-      result = {
-        ...failed,
-        evidence: [...(result?.evidence ?? commandEvidence), ...failed.evidence],
-      };
-    }
-    if (quiescenceError) throw quiescenceError;
-  }
-
-  return result ?? failedVerificationResult("OMP verification ended without a result");
-}
-
-export async function queueOmpFollowUp(agentSessionId: string, prompt: string): Promise<boolean> {
-  const managed = ompSessions.get(agentSessionId);
-  if (!managed?.session?.isStreaming) return false;
-  await managed.session.followUp(prompt);
-  return true;
-}
 
 export async function abortOmpSession(agentSessionId: string): Promise<boolean> {
   const managed = ompSessions.get(agentSessionId);

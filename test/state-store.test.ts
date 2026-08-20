@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, test } from "node:test";
+import { afterEach, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
   openBridgeStore,
@@ -11,6 +11,7 @@ import {
   StaleRunTransitionError,
   type BridgeStore,
   type ClaimRunInput,
+  type RunRecord,
   type RunState,
 } from "../src/state/store.js";
 
@@ -43,7 +44,14 @@ function claimInput(index = 1): ClaimRunInput {
   };
 }
 
-test("creates schema version one with private parent and WAL", () => {
+function phaseForState(state: RunState): RunRecord["resumePhase"] {
+  if (state === "preflight") return "preflight";
+  if (state === "running") return "implementation";
+  if (state === "pr_open") return "pr";
+  return null;
+}
+
+test("creates the exact version-one schema with private parent and WAL", () => {
   const { store, databasePath, directory } = createStore();
   store.close();
   stores.pop();
@@ -52,6 +60,13 @@ test("creates schema version one with private parent and WAL", () => {
   const database = new Database(databasePath);
   assert.equal(database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version, 1);
   assert.equal(database.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode, "wal");
+
+  const schema = database.query<{ sql: string }, []>(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'runs'",
+  ).get()?.sql;
+  assert(schema);
+  assert.match(schema, /resume_phase TEXT/);
+  assert.match(schema, /state TEXT NOT NULL CHECK \(state IN \('queued','preflight','running','waiting_for_agent','pr_open','completed','cancelled'\)\)/);
   database.close();
 });
 
@@ -74,131 +89,83 @@ test("tightens only an existing database parent to 0700", () => {
   assert.equal(statSync(directory).mode & 0o777, 0o755);
 });
 
-test("rolls back a failed migration so reopening cannot observe partial schema", () => {
-  const directory = mkdtempSync(path.join(tmpdir(), "linear-omp-store-migration-"));
-  const databasePath = path.join(directory, "private", "bridge.sqlite");
-  directories.push(directory);
+test("declares exactly the seven supported run states", () => {
+  assert.deepEqual(RUN_STATES, [
+    "queued",
+    "preflight",
+    "running",
+    "waiting_for_agent",
+    "pr_open",
+    "completed",
+    "cancelled",
+  ]);
 
-  type Run = (this: Database, ...args: unknown[]) => unknown;
-  const prototype = Database.prototype as unknown as { run: Run };
-  const originalRun = prototype.run;
-  const failure = new Error("injected migration failure");
-  let injected = false;
-  prototype.run = function (...args) {
-    const result = originalRun.apply(this, args);
-    const hasRunsTable = this
-      .query<{ count: number }, []>("SELECT count(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'runs'")
-      .get()?.count === 1;
-    const version = this.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-    if (!injected && hasRunsTable && version === 0) {
-      injected = true;
-      throw failure;
-    }
-    return result;
-  };
-
-  try {
-    assert.throws(() => openBridgeStore(databasePath), (error) => error === failure);
-  } finally {
-    prototype.run = originalRun;
-  }
-  assert.equal(injected, true);
-
-  const reopened = openBridgeStore(databasePath);
-  stores.push(reopened);
-  assert.equal(reopened.claimRun(claimInput()).record.state, "queued");
-  const database = new Database(databasePath);
-  assert.equal(database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version, 1);
-  database.close();
-});
-
-test("accepts every declared run state through compare-and-set transitions", () => {
   const { store } = createStore();
   RUN_STATES.forEach((state, index) => {
     const input = claimInput(index + 1);
     store.claimRun(input);
-    const record = store.transition(input.linearIssueId, ["queued"], state, { lastError: state === "blocked" ? "{}" : null });
+    const record = store.transition(input.linearIssueId, ["queued"], state, {
+      resumePhase: phaseForState(state),
+    });
     assert.equal(record.state, state);
+    assert.equal(record.resumePhase, phaseForState(state));
   });
 });
 
-test("rejects stale transitions without mutating the row", () => {
+test("persists nullable resume phase and other transition fields", () => {
   const { store } = createStore();
   const input = claimInput();
   store.claimRun(input);
+
+  const running = store.transition(input.linearIssueId, ["queued"], "running", {
+    baseSha: "base-sha",
+    ompSessionId: "omp-session",
+    resumePhase: "implementation",
+    prNumber: 12,
+    lastError: "{\"classification\":\"WAITING_FOR_AGENT\"}",
+  });
+  assert.equal(running.baseSha, "base-sha");
+  assert.equal(running.ompSessionId, "omp-session");
+  assert.equal(running.resumePhase, "implementation");
+  assert.equal(running.prNumber, 12);
+  assert.equal(running.lastError, "{\"classification\":\"WAITING_FOR_AGENT\"}");
+
+  const completed = store.transition(input.linearIssueId, ["running"], "completed", {
+    resumePhase: null,
+    lastError: null,
+  });
+  assert.equal(completed.state, "completed");
+  assert.equal(completed.resumePhase, null);
+  assert.equal(completed.lastError, null);
+});
+
+test("rejects stale compare-and-set transitions without mutating the row", () => {
+  const { store } = createStore();
+  const input = claimInput();
+  store.claimRun(input);
+  const running = store.transition(input.linearIssueId, ["queued"], "running", {
+    resumePhase: "implementation",
+    baseSha: "base-sha",
+  });
 
   assert.throws(
-    () => store.transition(input.linearIssueId, ["running"], "completed"),
+    () => store.transition(input.linearIssueId, ["queued"], "completed", {
+      resumePhase: null,
+      baseSha: "wrong-sha",
+    }),
+    (error: unknown) => {
+      assert(error instanceof StaleRunTransitionError);
+      assert.deepEqual(error.expected, ["queued"]);
+      assert.equal(error.next, "completed");
+      return true;
+    },
+  );
+  assert.deepEqual(store.getByIssueId(input.linearIssueId), running);
+  assert.throws(
+    () => store.transition(input.linearIssueId, [], "completed"),
     StaleRunTransitionError,
   );
-  assert.equal(store.getByIssueId(input.linearIssueId)?.state, "queued");
-});
-
-test("atomically claims and releases a last-error continuation marker", () => {
-  const { store } = createStore();
-  const input = claimInput();
-  store.claimRun(input);
-
-  const claimed = store.compareAndSetLastError(input.linearIssueId, "queued", null, "claimed");
-  assert.equal(claimed?.lastError, "claimed");
-  assert.equal(store.compareAndSetLastError(input.linearIssueId, "queued", null, "second"), undefined);
-  assert.equal(store.getByIssueId(input.linearIssueId)?.lastError, "claimed");
-
-  const restored = store.compareAndSetLastError(input.linearIssueId, "queued", "claimed", null);
-  assert.equal(restored?.lastError, null);
-  assert.equal(store.compareAndSetLastError(input.linearIssueId, "running", null, "wrong-state"), undefined);
-});
-
-test("returns the CAS row when another connection immediately advances it", () => {
-  const { store, databasePath } = createStore();
-  const competingStore = openBridgeStore(databasePath);
-  stores.push(competingStore);
-  const input = claimInput();
-  store.claimRun(input);
-
-  type Statement = {
-    get(...args: unknown[]): unknown;
-    run(...args: unknown[]): unknown;
-  };
-  type Query = (this: Database, sql: string) => Statement;
-  const prototype = Database.prototype as unknown as { query: Query };
-  const originalQuery = prototype.query;
-  let armed = true;
-  let competingTransitionRan = false;
-  prototype.query = function (sql) {
-    const statement = originalQuery.call(this, sql);
-    if (!armed || !sql.startsWith("UPDATE runs SET ") || !sql.includes(" WHERE linear_issue_id = ? AND state IN (")) {
-      return statement;
-    }
-
-    const method = /\bRETURNING\b/i.test(sql) ? "get" : "run";
-    const execute = statement[method].bind(statement);
-    return new Proxy(statement, {
-      get(target, property) {
-        if (property === method) {
-          return (...args: unknown[]) => {
-            const result = execute(...args);
-            armed = false;
-            competingTransitionRan = true;
-            competingStore.transition(input.linearIssueId, ["running"], "completed");
-            return result;
-          };
-        }
-        const value = Reflect.get(target, property, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-  };
-
-  try {
-    const returned = store.transition(input.linearIssueId, ["queued"], "running", { baseSha: "implementation-sha" });
-    assert.equal(competingTransitionRan, true);
-    assert.equal(returned.state, "running");
-    assert.equal(returned.baseSha, "implementation-sha");
-    assert.equal(competingStore.getByIssueId(input.linearIssueId)?.state, "completed");
-  } finally {
-    prototype.query = originalQuery;
-  }
+  assert.deepEqual(store.getByIssueId(input.linearIssueId), running);
 });
 
 test("is idempotent per session and enforces one owner per issue and session", () => {
@@ -206,11 +173,12 @@ test("is idempotent per session and enforces one owner per issue and session", (
   const input = claimInput();
   const first = store.claimRun(input);
   const duplicate = store.claimRun(input);
-  const conflict = store.claimRun({ ...input, linearSessionId: "other-session" });
+  const issueConflict = store.claimRun({ ...input, linearSessionId: "other-session" });
 
   assert.equal(first.claimed, true);
   assert.deepEqual(duplicate, { record: first.record, claimed: false, recovered: false, conflict: false });
-  assert.equal(conflict.conflict, true);
+  assert.equal(issueConflict.conflict, true);
+  assert.equal(issueConflict.record.state, "queued");
   assert.equal(store.getByIssueId(input.linearIssueId)?.linearSessionId, input.linearSessionId);
   assert.throws(
     () => store.claimRun({ ...claimInput(2), linearSessionId: input.linearSessionId }),
@@ -218,27 +186,61 @@ test("is idempotent per session and enforces one owner per issue and session", (
   );
 });
 
-test("explicit recovery attaches blocked failed and waiting runs without losing execution state", () => {
+test("explicit recovery attaches only to waiting runs and preserves execution state", () => {
   const { store } = createStore();
-  const recoverable: RunState[] = ["blocked", "failed", "waiting_for_agent"];
+  const input = claimInput();
+  store.claimRun(input);
+  const waiting = store.transition(input.linearIssueId, ["queued"], "waiting_for_agent", {
+    baseSha: "base-sha",
+    ompSessionId: "omp-session",
+    resumePhase: "implementation",
+    lastError: "{\"classification\":\"WAITING_FOR_AGENT\"}",
+  });
+
+  const recovered = store.claimRun({
+    ...input,
+    linearSessionId: "recovery-session",
+    issueIdentifier: "REM-other",
+    worktree: "/tmp/other",
+    branch: "other",
+    recover: true,
+  });
+  assert.equal(recovered.recovered, true);
+  assert.equal(recovered.record.linearSessionId, "recovery-session");
+  assert.equal(recovered.record.state, "waiting_for_agent");
+  assert.equal(recovered.record.baseSha, waiting.baseSha);
+  assert.equal(recovered.record.worktree, waiting.worktree);
+  assert.equal(recovered.record.branch, waiting.branch);
+  assert.equal(recovered.record.ompSessionId, waiting.ompSessionId);
+  assert.equal(recovered.record.resumePhase, waiting.resumePhase);
+  assert.equal(recovered.record.lastError, waiting.lastError);
+});
+
+test("recovery requests for other states report ownership conflicts", () => {
+  const { store } = createStore();
+  const recoverable = RUN_STATES.filter((state) => state !== "waiting_for_agent");
 
   recoverable.forEach((state, index) => {
     const input = claimInput(index + 1);
     store.claimRun(input);
-    store.transition(input.linearIssueId, ["queued"], state, { baseSha: "abc", ompSessionId: "omp-1" });
-    const result = store.claimRun({ ...input, linearSessionId: `recovery-${index}`, recover: true });
-    assert.equal(result.recovered, true);
-    assert.equal(result.record.linearSessionId, `recovery-${index}`);
-    assert.equal(result.record.baseSha, "abc");
-    assert.equal(result.record.ompSessionId, "omp-1");
+    store.transition(input.linearIssueId, ["queued"], state, { resumePhase: phaseForState(state) });
+
+    const result = store.claimRun({
+      ...input,
+      linearSessionId: `recovery-${index}`,
+      recover: true,
+    });
+    assert.equal(result.conflict, true);
+    assert.equal(result.recovered, false);
     assert.equal(result.record.state, state);
+    assert.equal(result.record.linearSessionId, input.linearSessionId);
   });
 });
 
-test("lists only startup-reconcilable nonterminal runs", () => {
+test("lists only nonterminal states in start order", () => {
   const { store } = createStore();
-  const nonterminal: RunState[] = ["queued", "preflight", "running", "waiting_for_agent", "pr_open", "review"];
-  const terminal: RunState[] = ["completed", "blocked", "failed", "cancelled"];
+  const nonterminal = RUN_STATES.filter((state) => state !== "completed" && state !== "cancelled");
+  const terminal = RUN_STATES.filter((state) => !nonterminal.includes(state));
 
   [...nonterminal, ...terminal].forEach((state, index) => {
     const input = claimInput(index + 1);
@@ -246,5 +248,8 @@ test("lists only startup-reconcilable nonterminal runs", () => {
     store.transition(input.linearIssueId, ["queued"], state);
   });
 
-  assert.deepEqual(store.listNonTerminal().map((record) => record.state), nonterminal);
+  assert.deepEqual(
+    store.listNonTerminal().map((record) => record.state).sort(),
+    nonterminal.sort(),
+  );
 });

@@ -113,7 +113,7 @@ export function createLinearWebhookRequestHandler(
       console.log("linear webhook received", {
         type: payload.data.type,
         action: payload.data.action,
-        issue: payload.data.data.identifier ?? payload.data.data.id,
+        issue: payload.data.data.id,
         state: payload.data.data.state?.name ?? payload.data.data.stateId,
       });
       void issueHandler(payload.data).catch((error: Error) => {

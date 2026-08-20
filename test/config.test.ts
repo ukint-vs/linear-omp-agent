@@ -4,11 +4,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { test } from "node:test";
+import { test } from "bun:test";
 
 const execFileAsync = promisify(execFile);
 const canonicalCwd = realpathSync.native(process.cwd());
 const defaultRepoRoot = resolve(canonicalCwd, ".config-test-repository");
+const defaultServiceRoot = resolve(realpathSync.native("/var"), "lib/linear-omp-agent");
 
 async function loadConfig(env: Record<string, string | undefined> = {}) {
   const { stdout } = await execFileAsync(process.execPath, [
@@ -70,16 +71,27 @@ async function rejectConfig(env: Record<string, string>, message: RegExp) {
   });
 }
 
-test("bridge paths and base branch have resolved safe defaults", async () => {
+test("bridge paths and base branch have hardened service defaults", async () => {
   const result = await loadConfig();
 
   assert.equal(result.config.BASE_BRANCH, "main");
   assert.equal(result.config.REPO_ROOT, defaultRepoRoot);
-  assert.equal(result.config.WORKTREE_ROOT, resolve(canonicalCwd, "data/worktrees"));
-  assert.equal(result.config.OMP_SESSION_DIR, resolve(canonicalCwd, "data/omp-sessions"));
-  assert.equal(result.config.BRIDGE_DB_PATH, resolve(canonicalCwd, "data/bridge.sqlite"));
-  assert.ok(isAbsolute(result.config.TOKEN_STORE_PATH));
-  assert.ok(isAbsolute(result.config.STATE_STORE_PATH));
+  assert.equal(result.config.WORKTREE_ROOT, resolve(defaultServiceRoot, "worktrees"));
+  assert.equal(result.config.OMP_SESSION_DIR, resolve(defaultServiceRoot, "omp-sessions"));
+  assert.equal(result.config.BRIDGE_DB_PATH, resolve(defaultServiceRoot, "state/bridge.sqlite"));
+  assert.equal(result.config.TOKEN_STORE_PATH, resolve(defaultServiceRoot, "oauth/linear-tokens.json"));
+  assert.equal(result.config.STATE_STORE_PATH, resolve(defaultServiceRoot, "oauth/oauth-states.json"));
+  for (const path of [
+    result.config.WORKTREE_ROOT,
+    result.config.OMP_SESSION_DIR,
+    result.config.BRIDGE_DB_PATH,
+    result.config.TOKEN_STORE_PATH,
+    result.config.STATE_STORE_PATH,
+  ]) {
+    assert.ok(isAbsolute(path));
+    assert.ok(!path.startsWith(`${defaultRepoRoot}/`));
+    assert.ok(!path.startsWith(`${canonicalCwd}/`));
+  }
 });
 
 test("publicConfig includes OMP bridge runtime settings", async () => {
@@ -87,9 +99,9 @@ test("publicConfig includes OMP bridge runtime settings", async () => {
 
   assert.equal(result.publicConfig.repoRoot, defaultRepoRoot);
   assert.equal(result.publicConfig.baseBranch, "main");
-  assert.equal(result.publicConfig.worktreeRoot, resolve(canonicalCwd, "data/worktrees"));
-  assert.equal(result.publicConfig.ompSessionDir, resolve(canonicalCwd, "data/omp-sessions"));
-  assert.equal(result.publicConfig.bridgeDbPath, resolve(canonicalCwd, "data/bridge.sqlite"));
+  assert.equal(result.publicConfig.worktreeRoot, resolve(defaultServiceRoot, "worktrees"));
+  assert.equal(result.publicConfig.ompSessionDir, resolve(defaultServiceRoot, "omp-sessions"));
+  assert.equal(result.publicConfig.bridgeDbPath, resolve(defaultServiceRoot, "state/bridge.sqlite"));
   assert.equal(result.publicConfig.ompProgressDebounceMs, 1234);
   assert.equal(result.publicConfig.ompProgressHeartbeatMs, 5678);
   assert.equal(result.publicConfig.ompProgressLongToolMs, 3456);
@@ -222,18 +234,21 @@ for (const [name, env] of [
   });
 }
 
-test("rejects roots that overlap through a symlink", async (context) => {
+test("rejects roots that overlap through a symlink", async () => {
   const directory = mkdtempSync(join(tmpdir(), "linear-omp-config-"));
-  context.after(() => rmSync(directory, { recursive: true, force: true }));
-  const repository = join(directory, "repository");
-  const alias = join(directory, "worktree-alias");
-  mkdirSync(repository);
-  symlinkSync(repository, alias, "dir");
+  try {
+    const repository = join(directory, "repository");
+    const alias = join(directory, "worktree-alias");
+    mkdirSync(repository);
+    symlinkSync(repository, alias, "dir");
 
-  await rejectConfig({
-    REPO_ROOT: repository,
-    WORKTREE_ROOT: alias,
-  }, /must not overlap/);
+    await rejectConfig({
+      REPO_ROOT: repository,
+      WORKTREE_ROOT: alias,
+    }, /must not overlap/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("publicConfig does not expose configured secrets", async () => {

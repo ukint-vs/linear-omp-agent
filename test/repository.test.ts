@@ -5,7 +5,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   realpathSync,
   rmSync,
   unlinkSync,
@@ -13,14 +12,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, test } from "node:test";
+import { afterEach, test } from "bun:test";
 import {
   canonicalRepositoryUrl,
   createIssueWorktree,
   fetchBase,
   inspectWorktree,
-  listPullRequests,
-  markPullRequestReady,
   pushStoredBranch,
   removeCleanWorktree,
   restoreIssueWorktree,
@@ -94,23 +91,6 @@ async function createRemovedPreflightWorktree(branch = "rem-8-preflight") {
   return { ...repository, baseSha, branch, worktree };
 }
 
-function installFakeGh(directory: string): { bin: string; log: string; response: string } {
-  const bin = path.join(directory, "bin");
-  const log = path.join(directory, "gh.log");
-  const response = path.join(directory, "gh-response.json");
-  mkdirSync(bin);
-  const executable = path.join(bin, "gh");
-  writeFileSync(executable, `#!/bin/sh
-printf '%s\\n' "$*" >> "$GH_LOG"
-case "$1:$2" in
-  pr:list|pr:view) cat "$GH_RESPONSE" ;;
-  pr:ready) exit 0 ;;
-  *) exit 64 ;;
-esac
-`);
-  chmodSync(executable, 0o755);
-  return { bin, log, response };
-}
 
 test("fetches origin base and creates one locked issue worktree", async () => {
   const { origin, repoRoot, worktreeRoot } = createRepository();
@@ -520,59 +500,6 @@ test("refuses to restore a branch owned by another worktree", async () => {
   assert.equal(existsSync(worktree), false);
 });
 
-test("revalidates the remote PR head OID immediately before marking it ready", async () => {
-  const { directory, repoRoot } = createRepository();
-  const fake = installFakeGh(directory);
-  const previousPath = process.env.PATH;
-  const previousLog = process.env.GH_LOG;
-  const previousResponse = process.env.GH_RESPONSE;
-  process.env.PATH = `${fake.bin}${path.delimiter}${previousPath ?? ""}`;
-  process.env.GH_LOG = fake.log;
-  process.env.GH_RESPONSE = fake.response;
-  const implementationCommit = "1".repeat(40);
-  const changedCommit = "2".repeat(40);
-  const pullRequest = {
-    number: 8,
-    state: "OPEN",
-    isDraft: true,
-    headRefName: "rem-8-implementation",
-    headRefOid: implementationCommit,
-    baseRefName: "main",
-    url: "https://github.com/ukint-vs/linear-omp-agent/pull/8",
-    mergedAt: null,
-  };
-
-  try {
-    writeFileSync(fake.response, JSON.stringify([pullRequest]));
-    assert.equal(
-      (await listPullRequests(repoRoot, pullRequest.headRefName, pullRequest.baseRefName))[0]?.headRefOid,
-      implementationCommit,
-    );
-
-    writeFileSync(fake.response, JSON.stringify({ ...pullRequest, headRefOid: changedCommit }));
-    await assert.rejects(
-      markPullRequestReady(repoRoot, pullRequest.number, implementationCommit),
-      new Error(
-        `pull request #${pullRequest.number} head changed: expected ${implementationCommit}, got ${changedCommit}`,
-      ),
-    );
-    assert.doesNotMatch(readFileSync(fake.log, "utf8"), /^pr ready/m);
-
-    writeFileSync(fake.response, JSON.stringify(pullRequest));
-    await markPullRequestReady(repoRoot, pullRequest.number, implementationCommit);
-    const commands = readFileSync(fake.log, "utf8");
-    assert.match(commands, /pr list .*headRefOid/);
-    assert.match(commands, /pr view .*headRefOid/);
-    assert.match(commands, /^pr ready 8$/m);
-  } finally {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
-    if (previousLog === undefined) delete process.env.GH_LOG;
-    else process.env.GH_LOG = previousLog;
-    if (previousResponse === undefined) delete process.env.GH_RESPONSE;
-    else process.env.GH_RESPONSE = previousResponse;
-  }
-});
 
 test("restores the original lock when clean worktree removal fails", async () => {
   const { directory, repoRoot, worktreeRoot } = createRepository();

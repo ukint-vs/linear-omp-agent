@@ -1,63 +1,156 @@
 # Linear OMP Agent
 
-`linear-omp-agent` is a durable execution bridge between Linear Agent Sessions and the OMP SDK. It accepts signed Linear webhooks, claims one ready issue in SQLite, executes it in a locked Git worktree for one configured repository, and carries the result to a verified pull request.
+`linear-omp-agent` is a Linear OAuth Agent Session bridge. Install it as the
+bridge between one Linear workspace and one configured Git repository. It
+claims a leaf issue that is already `Ready`, prepares an isolated worktree,
+runs the OMP implementation session, and carries a successful implementation
+to one draft pull request.
 
-Linear is the canonical tracker for implementation work. Repository specifications stay under `docs/specs`. GitHub is used only for feature branches, pull requests, and human review.
+Linear remains the canonical implementation tracker. Repository specifications
+remain under `docs/specs/`. GitHub is the branch, pull-request, and human
+review surface. The bridge never becomes a second issue tracker.
 
-## V1 execution contract
+## Execution path
 
 ```text
-Ready Linear issue
-  -> signed Agent Session webhook
-  -> durable SQLite claim
+leaf Ready issue with a complete Agent Task
+  -> signed Linear Agent Session webhook
+  -> one durable issue claim
   -> preflight against current origin/main
   -> locked issue worktree
-  -> OMP implementation and issue verification
+  -> OMP implementation
+  -> exact Verification commands and exact commit validation
+  -> push the stored feature branch
   -> one draft pull request
-  -> fresh OMP pull-request verification
-  -> ready pull request and human review
-  -> GitHub-confirmed merge plus Linear Done
-  -> clean worktree removal
+  -> terminal response in the Linear Agent Session
 ```
 
-V1 supports one Linear installation, one configured Git repository, the `origin` remote, and `BASE_BRANCH=main`. It has no scheduler or polling loop. Signed webhooks drive live lifecycle changes, and startup reconciliation recovers durable nonterminal runs.
+The bridge owns execution up to the draft PR. A human reviews and merges the
+PR. Linear's native GitHub integration owns review and completion status. The
+bridge does not mark a PR ready, review its own diff, merge, or deploy.
 
-The bridge does not create or synchronize GitHub Issues. It does not merge pull requests, push `main`, bypass branch protection, or run deployment actions.
+V1 supports one Linear OAuth installation, one configured repository, the
+`origin` remote, and `BASE_BRANCH=main`. There is no scheduler or polling
+loop.
 
-### V1 acceptance matrix
+## What to put in a Linear issue
 
-Before enabling autonomous execution, exercise the durable path with the following cases. A smoke command or webhook failure must stop the enclosing command block.
+Assign and start a Linear Agent Session only for a leaf issue in the exact
+`Ready` state. The issue body must contain nonempty Markdown sections with
+these exact headings:
 
-| Case | Required result |
+- `Outcome`
+- `Context`
+- `Specification`
+- `Scope`
+- `Out of scope`
+- `Acceptance criteria`
+- `Verification`
+- `Deliverable`
+
+`Specification` must point only to repository-relative specification or ADR
+files that already exist on `origin/main`. The issue's `Scope`, `Out of scope`,
+acceptance criteria, and canonical verification commands are the contract that
+OMP follows.
+
+## Daily use
+
+1. Create or update the implementation issue in Linear. Make it a leaf `Ready`
+   issue with all required `Agent Task` sections and resolved prerequisites.
+2. Assign the issue to the installed Linear OAuth agent and start an Agent
+   Session.
+3. The signed webhook is acknowledged immediately. The bridge claims the issue
+   once, fetches the current `origin/main`, validates the issue and branch
+   inputs, and creates a locked worktree under `WORKTREE_ROOT`.
+4. OMP runs in that worktree and follows the project's implementation skill.
+   Its strict result is `IMPLEMENTED`, `WAITING_FOR_AGENT`, or `FAILED`. The
+   bridge accepts `IMPLEMENTED` only when the worktree is clean, every
+   required Verification command returned exit code `0`, the reported commit
+   is the exact `HEAD`, and `HEAD` is ahead of the stored base SHA.
+5. The bridge pushes only the stored feature branch and creates or queries
+   exactly one draft PR with the Linear identifier and URL. It persists
+   `pr_open`, posts the terminal response, and stops. It does not start a
+   verification turn or change the PR's draft/readiness state.
+6. A human reviews and merges the PR using the repository's normal branch
+   protection. Linear's native GitHub integration updates the issue workflow
+   status; it is not duplicated by the bridge.
+
+The stored branch, base SHA, worktree, and OMP session identify one execution.
+The bridge does not silently switch repositories, branches, or commits.
+
+## Durable states and continuation
+
+The bridge stores exactly these run states:
+
+| State | Meaning |
 | --- | --- |
-| Normal `READY` issue | One `queued` row reaches `preflight`; preflight records the current base and creates one locked worktree, the exact Linear `Ready → In Progress` transition succeeds, and only then does SQLite transition `preflight → running`. One draft PR is created, fresh verification passes, and completion requires a ready PR, Linear Done, and a GitHub-confirmed merge. |
-| Duplicate Agent Session webhook | Deliver the same webhook twice. Keep one SQLite row keyed by issue, one worktree, and one OMP turn; the second delivery is idempotent and does not claim or execute again. |
-| `BLOCKED` | An unresolved Linear or environment prerequisite leaves the run `blocked`, stores compact JSON evidence, leaves the issue workflow status unchanged, and removes only a still-clean preflight worktree. |
-| `STALE` | Code already landed or the issue assumptions no longer match current `main`; leave the run `blocked` with evidence and do not execute implementation. |
-| `UNDERSPECIFIED` | A required implementation, acceptance, or verification decision is missing; leave the run `blocked` with an elicitation and no implementation turn. |
-| `SPEC_CONFLICT` | Issue, specification, or ADR sources contradict one another; leave the run `blocked` with path/line evidence and do not mutate the canonical documents. |
-| Service restart during `running` | Reconcile the interrupted run to `waiting_for_agent`, retain and validate its worktree and OMP session, and require explicit continuation without starting a duplicate turn. |
-| Failed fresh PR verification | Keep the PR draft, transition to `waiting_for_agent`, store/post verification evidence, and never mark the PR ready or the run complete. |
-| Failed implementation Verification | In a separate run from fresh PR verification, make an implementation `Verification` command exit nonzero (for example, exit `23`). Confirm the failure and exit code are recorded and that the stored branch is not pushed, no PR is created, `gh pr ready` is never called, and neither Linear Done nor completion is claimed. |
-| Closed, unmerged PR | Keep the issue In Progress, transition to `waiting_for_agent`, and retain the worktree for explicit recovery. |
-| Dirty cancellation or cleanup | Leave the dirty worktree in place, record manual-recovery evidence, and never force-remove, hard-reset, overwrite the branch, or force-push. |
+| `queued` | The signed session was accepted and the issue claim was stored. |
+| `preflight` | Issue, repository, base SHA, branch, and worktree preflight is running. |
+| `running` | OMP is implementing the issue in the retained worktree. |
+| `waiting_for_agent` | A non-happy result or error needs an explicit prompted continuation. |
+| `pr_open` | The one draft PR was created and the bridge stopped. |
+| `completed` | External completion was confirmed and the run is terminal. |
+| `cancelled` | An explicit stop or cancellation ended the run. |
 
-The four named non-`READY` classifications are exhaustive for V1: `BLOCKED`, `STALE`, `UNDERSPECIFIED`, and `SPEC_CONFLICT`.
+Each run also has nullable `resumePhase`. When present it is exactly one of
+`preflight`, `implementation`, or `pr`. It identifies the phase to resume,
+not a new execution. `resumePhase` is null for work that has not failed or
+been stopped.
+
+Any non-happy preflight, implementation, push, or draft-PR result becomes
+`waiting_for_agent`, records concise evidence, retains the worktree, and
+stores the phase to resume. An explicit prompted Agent Session resumes that
+phase with the retained worktree and OMP session. A prompt received while an
+operation is active is acknowledged, but it is not queued for a second turn.
+
+Startup never resumes work. On startup, `queued`, `preflight`, and `running`
+runs become `waiting_for_agent` with their phase recorded. Existing
+`waiting_for_agent` and `pr_open` runs remain untouched until an explicit
+prompt. A stop or cancellation aborts an active OMP operation when possible,
+marks the run `cancelled`, and retains its worktree.
+
+There is no automatic replay, verification, review, PR readiness transition,
+failure cleanup, merge, or deployment. The bridge removes a worktree
+automatically only after independently confirming both a GitHub merge and
+Linear completion, and only when that worktree is clean. Every other outcome
+retains the worktree for operator cleanup.
+
+## Operator cleanup
+
+Inspect the durable record, branch, and worktree before removing anything:
+
+```bash
+git -C "$REPO_ROOT" worktree list
+git -C "$WORKTREE_PATH" status --short
+git -C "$WORKTREE_PATH" log -1 --oneline
+```
+
+Only remove a retained worktree after confirming that no run is active and that
+the branch and PR state are understood:
+
+```bash
+git -C "$REPO_ROOT" worktree unlock "$WORKTREE_PATH"
+git -C "$REPO_ROOT" worktree remove "$WORKTREE_PATH"
+```
+
+The bridge performs no automatic cleanup for waiting, cancelled, dirty,
+mismatched, or failed runs. Never use `git worktree remove --force`,
+`git reset --hard`, branch overwrite, or force-push as recovery. Preserve
+recorded evidence for manual recovery. The bridge has no `gh pr merge` or
+PR-readiness command path.
 
 ## Requirements
 
-- Bun `>=1.3.14` available at `/opt/bun/bin/bun`
-- npm, Git, GitHub CLI (`gh`), and `jq` for branch-protection verification
-- a dedicated Unix user and group named `linear-omp-agent`
-- one target repository and a fine-grained GitHub credential scoped only to it
-- a public HTTPS URL that forwards Linear requests to `127.0.0.1:8787`
+- Bun `>=1.3.14`, npm, Git, GitHub CLI (`gh`), and `jq`
+- a dedicated Unix service identity named `linear-omp-agent`
+- one target repository with an `origin` remote and a protected `main`
+- a fine-grained GitHub credential scoped only to that repository
+- a public HTTPS URL forwarding Linear requests to `127.0.0.1:8787`
 - a Linear administrator for the OAuth app and native GitHub integration
 
-## Manual control-plane setup
+## Control-plane setup
 
-### Linear
-
-Create the OAuth application manually at:
+Create the Linear OAuth app manually:
 
 ```text
 Linear Settings -> API -> New OAuth app
@@ -72,26 +165,13 @@ Configure:
 | OAuth scopes | `read, write, app:assignable, app:mentionable` |
 | Webhook events | Agent Session and Issue |
 
-Do not grant the OAuth app the `admin` scope.
+Do not grant the OAuth app the `admin` scope. Configure Linear's native
+GitHub integration so draft, ready, merged, and closed-unmerged PRs follow the
+workspace's existing issue workflow. The bridge only performs `Ready` to
+`In Progress` ownership before implementation. Human review and merge remain
+required.
 
-An administrator must also configure Linear's native GitHub integration before autonomous execution:
-
-- a draft pull request keeps the issue In Progress
-- a ready, open pull request moves the issue to the workspace's existing review-category status
-- a merged pull request moves the issue to Done
-- a closed, unmerged pull request leaves or returns the issue to In Progress
-
-The bridge is the only writer for Ready to In Progress. The native integration owns review and completion workflow changes. Do not configure a second review status writer or GitHub Issues synchronization.
-
-References:
-
-- https://linear.app/developers/oauth-2-0-authentication
-- https://linear.app/developers/webhooks
-- https://linear.app/developers/agent-best-practices
-
-### GitHub
-
-Use a fine-grained credential limited to the configured repository. Grant exactly:
+Use a fine-grained GitHub credential limited to the configured repository:
 
 | Repository permission | Access |
 | --- | --- |
@@ -99,96 +179,38 @@ Use a fine-grained credential limited to the configured repository. Grant exactl
 | Contents | Read and write |
 | Pull requests | Read and write |
 
-Do not grant Issues, Actions, Deployments, Administration, organization, or account permissions.
+Do not grant Issues, Actions, Deployments, Administration, organization, or
+account permissions. Protect `main` with pull-request review and rejected
+force-pushes. Keep the service identity out of ruleset bypass and update
+allowances.
 
-Create an active repository ruleset named `linear-omp-main-protection` targeting `refs/heads/main`. Configure it as follows:
+## Service and filesystem boundary
 
-- enable `Restrict updates`; allow updates or bypass only for an explicitly named human release/admin team
-- keep `linear-omp-agent` out of both the allowed update actors and the ruleset bypass actors
-- require a pull request and at least one human approval
-- reject force pushes
+Run the service as `linear-omp-agent:linear-omp-agent` with no login shell,
+privileged supplementary groups, or production-secret access. Keep bridge
+code root-owned and keep the service's writable state under its dedicated
+state directory:
 
-With `Restrict updates` active and the service identity absent from the allowed/bypass lists, its `Contents: Read and write` token can push feature branches but cannot update `main`. A human with separate authority performs the merge.
-
-Verify the active ruleset as the service identity after its GitHub CLI credentials are configured:
-
-```bash
-sudo -u linear-omp-agent -H env \
-  PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin \
-  sh <<'RULESET_CHECK'
-set -eu
-SERVICE_ID="$(gh api user --jq '.id')"
-gh api repos/OWNER/REPOSITORY/rulesets |
-  jq -e --arg service_id "$SERVICE_ID" '
-    def configured_actor_ids:
-      [
-        .bypass_actors[]?.actor_id,
-        .allowed_actors[]?.actor_id,
-        .allowed_actors[]?.id,
-        .rules[]?.parameters?.allowed_actors[]?.actor_id,
-        .rules[]?.parameters?.allowed_actors[]?.id,
-        .rules[]?.parameters?.update_allowances[]?.actor_id,
-        .rules[]?.parameters?.update_allowances[]?.id
-      ]
-      | map(select(. != null) | tostring);
-    [.[] | select(.name == "linear-omp-main-protection")] |
-    if length != 1 then error("missing or duplicate main ruleset") else .[0] end |
-    . as $r |
-    if ($r.enforcement != "active"
-        or (($r.conditions.ref_name.include // []) | index("refs/heads/main")) == null
-        or (any($r.rules[]?; .type == "update") | not)
-        or (any($r.rules[]?; .type == "pull_request") | not)
-        or (any($r.rules[]?;
-              .type == "pull_request"
-              and ((.parameters.required_approving_review_count // 0) >= 1)
-            ) | not)
-        or (any($r.rules[]?; .type == "non_fast_forward") | not)
-        or (($r | configured_actor_ids | index($service_id)) != null)
-        or ($r.current_user_can_bypass != "never"))
-    then error("main ruleset is missing active Restrict updates, required approval, non-fast-forward, service-identity exclusion, or service-bypass authority")
-    else {
-      name: $r.name,
-      enforcement: $r.enforcement,
-      current_user_can_bypass: $r.current_user_can_bypass,
-      restrict_updates_on_main: any($r.rules[]?; .type == "update"),
-      required_approvals: ([$r.rules[]? | select(.type == "pull_request") | (.parameters.required_approving_review_count // 0)][0]),
-      non_fast_forward: any($r.rules[]?; .type == "non_fast_forward"),
-      configured_actor_ids: ($r | configured_actor_ids),
-      service_identity_id: $service_id
-    }
-    end'
-RULESET_CHECK
+```text
+/opt/linear-omp-agent                         bridge code and dist
+/etc/linear-omp-agent/linear-omp-agent.env   protected configuration
+/var/lib/linear-omp-agent/repository         one configured repository
+/var/lib/linear-omp-agent/worktrees          retained issue worktrees
+/var/lib/linear-omp-agent/omp-sessions       persistent OMP sessions
+/var/lib/linear-omp-agent/state/bridge.sqlite durable bridge state
+/var/lib/linear-omp-agent/oauth/             Linear OAuth JSON files
 ```
 
-The heredoc runs both the ruleset query and its `jq` verification as `linear-omp-agent`. `SERVICE_ID` is fetched inside that service shell and passed to `jq` with `--arg`; an operator-account identity must not be substituted. The command fails unless the active ruleset includes `refs/heads/main`, its `update` rule (the `Restrict updates` rule), a `pull_request` rule with `required_approving_review_count >= 1`, and `non_fast_forward`, unless the service identity is absent from every exposed allowed or bypass actor list, and unless the response reports `current_user_can_bypass == "never"`. Requiring `never` prevents team, role, or administrator authority from granting an indirect service bypass.
-
-
-## Service identity and filesystem boundary
-
-Run the system service as `linear-omp-agent:linear-omp-agent`. Give this identity no login shell, no supplementary privileged groups, and no access to production secrets.
-
-Use this layout:
-
-| Path | Owner and mode | Purpose |
-| --- | --- | --- |
-| `/opt/linear-omp-agent` | `root:root`, not group/world writable | bridge code, dependencies, and `dist` |
-| `/etc/linear-omp-agent` | `root:linear-omp-agent`, `0750` | service configuration directory |
-| `/etc/linear-omp-agent/linear-omp-agent.env` | `root:linear-omp-agent`, `0640` | bridge, Linear, and approved non-production credentials |
-| `/var/lib/linear-omp-agent` | `linear-omp-agent:linear-omp-agent`, `0700` | systemd `StateDirectory` and service home |
-| `/var/lib/linear-omp-agent/repository` | service-owned, enclosed by the `0700` state directory | the single configured repository |
-| `/var/lib/linear-omp-agent/worktrees` | service-owned | issue worktrees |
-| `/var/lib/linear-omp-agent/omp-sessions` | service-owned | persistent OMP sessions |
-| `/var/lib/linear-omp-agent/state/bridge.sqlite` | service-owned | durable run state |
-| `/var/lib/linear-omp-agent/oauth/linear-tokens.json` | service-owned | Linear OAuth tokens |
-| `/var/lib/linear-omp-agent/oauth/oauth-states.json` | service-owned | short-lived OAuth state |
-
-Keep the environment file, OAuth files, OMP provider credentials, and GitHub CLI credential outside `REPO_ROOT` and `WORKTREE_ROOT`. Never put production secrets, production database credentials, deploy keys, environment dumps, or copied home-directory credentials in the target repository or an issue worktree.
-
-OMP sessions enable provider-visible secret obfuscation. Treat it as defense in depth only. Unix ownership, directory permissions, repository scope, and branch protection are the security boundary.
+Keep the environment file, OAuth files, provider credentials, deploy keys,
+production database credentials, and environment dumps outside
+`REPO_ROOT` and `WORKTREE_ROOT`. OMP secret obfuscation is defense in depth;
+Unix ownership, permissions, repository scope, and branch protection are the
+actual boundary.
 
 ## Configuration
 
-Store the production environment at `/etc/linear-omp-agent/linear-omp-agent.env`:
+Use the environment file at
+`/etc/linear-omp-agent/linear-omp-agent.env`:
 
 ```dotenv
 LINEAR_CLIENT_ID=
@@ -214,11 +236,13 @@ TOKEN_STORE_PATH=/var/lib/linear-omp-agent/oauth/linear-tokens.json
 STATE_STORE_PATH=/var/lib/linear-omp-agent/oauth/oauth-states.json
 ```
 
-`INSTALL_SECRET` protects the OAuth install endpoint and must contain at least 16 characters. `LINEAR_REDIRECT_URI` must exactly match Linear. The database path and both OAuth JSON paths must remain distinct.
+`INSTALL_SECRET` must contain at least 16 characters. Keep the database path
+and the two OAuth JSON paths distinct.
 
-## Build and exact checks
+## Build and service installation
 
-Build and check the root-owned release from `/opt/linear-omp-agent`:
+See `INSTALL.md` for the complete host setup, least-privilege ruleset check,
+and HTTPS configuration. The essential release commands are:
 
 ```bash
 set -e
@@ -228,95 +252,48 @@ sudo env PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin npm install
 sudo env PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin npm run typecheck
 sudo env PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin npm test
 sudo env PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin npm run build
-```
-
-After the service, HTTPS route, and Linear OAuth installation are ready, run both smoke checks as the service identity with its protected environment:
-
-```bash
-sudo -u linear-omp-agent -H env \
-  PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin \
-  sh -c 'set -e; set -a; . /etc/linear-omp-agent/linear-omp-agent.env; set +a; cd /opt/linear-omp-agent && npm run smoke:webhook && npm run smoke:linear'
-```
-
-`/opt/bun/bin/bun --version` must report at least `1.3.14`. Every install, typecheck, test, build, and smoke command must exit with status zero before enabling autonomous execution.
-
-## Install the systemd service
-
-The supplied unit runs as the dedicated service identity with:
-
-```text
-WorkingDirectory=/opt/linear-omp-agent
-EnvironmentFile=/etc/linear-omp-agent/linear-omp-agent.env
-HOME=/var/lib/linear-omp-agent
-ExecStart=/usr/bin/env bun dist/server.js
-```
-
-Install and start the system unit:
-
-```bash
-set -e
 sudo install -Dm644 systemd/linear-omp-agent.service.template \
   /etc/systemd/system/linear-omp-agent.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now linear-omp-agent
-sudo systemctl status linear-omp-agent --no-pager
 ```
 
-Inspect logs and the local health endpoint:
-
-```bash
-set -e
-sudo journalctl -u linear-omp-agent -n 100 --no-pager
-curl -fsS http://127.0.0.1:8787/healthz
-```
+The unit runs `/usr/bin/env bun dist/server.js` with Bun on `PATH`, uses
+`ProtectSystem=strict`, and writes only beneath
+`/var/lib/linear-omp-agent`.
 
 Expose only these routes through HTTPS:
 
 | Endpoint | Protection |
 | --- | --- |
-| `/healthz` | none; optional public health check |
-| `/linear/install` | `INSTALL_SECRET`; use only for installation |
+| `/healthz` | none; optional health check |
+| `/linear/install` | `INSTALL_SECRET` |
 | `/linear/oauth/callback` | OAuth `state` |
 | `/linear/webhook` | Linear HMAC signature and timestamp |
 
-Rate-limit `/linear/install` and invalid or noisy webhook traffic at the reverse proxy. Install the Linear app by visiting:
+Install the Linear app at:
 
 ```text
 https://your-domain.example/linear/install?install_secret=YOUR_INSTALL_SECRET
 ```
 
-## Startup reconciliation
+## Deliberate limits
 
-On service startup, the bridge reads every nonterminal run from `BRIDGE_DB_PATH`:
+- one configured repository, `origin`, and `main` branch
+- one issue-keyed execution and one draft PR per run
+- no scheduler, polling loop, replay engine, or queued follow-up turns
+- no bridge-owned PR verification, review, readiness transition, merge, or deploy
+- no automatic cleanup of failed, cancelled, dirty, or retained worktrees
+- no GitHub Issues creation or two-way issue synchronization
 
-- `queued` and `preflight` runs resume only their safe preflight path
-- an interrupted `running` run becomes `waiting_for_agent`; the bridge requests explicit continuation and never duplicates the OMP turn
-- `waiting_for_agent` runs retain and validate their worktree, branch, OMP session, and pull request before requesting continuation
-- `pr_open` and `review` runs are reconciled against both Linear and GitHub
-- completion requires both Linear Done and a GitHub-confirmed merge
-- missing or mismatched durable artifacts make the run fail with recorded evidence
-- interrupted terminal cleanup is retried before the terminal state is recorded
-
-There is no periodic scheduler. If reconciliation requests continuation, respond through the existing Linear Agent Session.
-
-## Worktree retention and cleanup
-
-| Situation | Policy |
-| --- | --- |
-| Preflight result is not `READY` | remove the still-clean worktree and retain classification evidence |
-| `waiting_for_agent` or `failed` | retain the worktree for explicit recovery |
-| Draft, open, or review pull request | retain the worktree |
-| Pull request closed without merge | retain the worktree and require explicit continuation |
-| Clean cancellation | unlock and remove the worktree |
-| Dirty cancellation | retain the worktree and record manual-recovery evidence |
-| Linear Done plus GitHub-confirmed merge | unlock and remove the clean worktree, then record completion |
-
-Cleanup never uses a forced worktree removal, hard reset, branch overwrite, or force push. Resolve a dirty or mismatched worktree manually from the recorded evidence instead of deleting it.
+When a retained run needs work, send an explicit prompted Agent Session for
+the same Linear issue. If the worktree is dirty or the durable record does
+not match the branch, commit, or PR, stop and recover it manually.
 
 ## Repository layout
 
 - `src/`: TypeScript service source
 - `test/`: Bun behavior tests
-- `systemd/linear-omp-agent.service.template`: system systemd unit
+- `systemd/linear-omp-agent.service.template`: systemd unit
 - `.env.example`: configuration reference
 - `dist/`: compiled output, ignored by Git

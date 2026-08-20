@@ -312,12 +312,3 @@ export async function validatePullRequestHead(
   }
   return pullRequest;
 }
-
-export async function markPullRequestReady(
-  repoRoot: string,
-  number: number,
-  implementationCommit: string,
-): Promise<void> {
-  await validatePullRequestHead(repoRoot, number, implementationCommit);
-  await run(["gh", "pr", "ready", String(number)], repoRoot);
-}

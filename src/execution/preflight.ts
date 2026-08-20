@@ -291,8 +291,8 @@ export async function validateSpecificationPaths(worktreePath: string, specifica
     if (/\s/.test(extracted)) {
       throw new SpecificationPathError(extracted, "whitespace is not allowed in specification paths");
     }
-    const fragment = extracted.indexOf("#");
-    const rawPath = fragment === -1 ? extracted : extracted.slice(0, fragment);
+    const suffix = extracted.search(/[?#]/);
+    const rawPath = suffix === -1 ? extracted : extracted.slice(0, suffix);
     const withoutFragment = rawPath.replaceAll("\\", "/");
     if (path.posix.isAbsolute(withoutFragment) || path.win32.isAbsolute(rawPath)) {
       throw new SpecificationPathError(extracted, "absolute paths are not allowed");
@@ -470,6 +470,7 @@ export function buildOmpPreflightPrompt(issue: IssueExecutionContext, specPaths:
     specPaths,
     classificationPrecedence: PREFLIGHT_CLASSIFICATION_PRECEDENCE,
     classificationDefinitions: PREFLIGHT_CLASSIFICATION_DEFINITIONS,
+    skillPolicy: "Invoke only issue-preflight; do not invoke another skill.",
   })}`;
 }
 
@@ -579,9 +580,11 @@ export async function runOmpPreflight(input: RunOmpPreflightInput): Promise<Pref
     if (output?.error) throw new Error(output.error);
     if (!("data" in (output ?? {}))) throw new Error("OMP preflight completed without structured output");
     result = preflightResultSchema.parse(output?.data);
-    const expected = new Set(input.specPaths);
-    if (result.specPaths.length !== expected.size || result.specPaths.some((specPath) => !expected.has(specPath))) {
-      throw new Error("OMP preflight returned specification paths outside the validated set");
+    if (
+      result.specPaths.length !== input.specPaths.length
+      || result.specPaths.some((specPath, index) => specPath !== input.specPaths[index])
+    ) {
+      throw new Error("OMP preflight returned specification paths outside the validated set or in a different order");
     }
   } catch (error) {
     failure = error;

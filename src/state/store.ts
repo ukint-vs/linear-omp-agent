@@ -8,10 +8,7 @@ export const RUN_STATES = [
   "running",
   "waiting_for_agent",
   "pr_open",
-  "review",
   "completed",
-  "blocked",
-  "failed",
   "cancelled",
 ] as const;
 
@@ -27,6 +24,7 @@ export type RunRecord = {
   worktree: string;
   branch: string;
   ompSessionId: string | null;
+  resumePhase: "preflight" | "implementation" | "pr" | null;
   state: RunState;
   prNumber: number | null;
   startedAt: string;
@@ -54,7 +52,7 @@ export type ClaimRunResult = {
 
 export type RunPatch = Partial<Pick<RunRecord,
   "issueIdentifier" | "repo" | "baseBranch" | "baseSha" | "worktree" | "branch" |
-  "ompSessionId" | "prNumber" | "lastError"
+  "ompSessionId" | "resumePhase" | "prNumber" | "lastError"
 >>;
 
 type RunRow = {
@@ -67,6 +65,7 @@ type RunRow = {
   worktree: string;
   branch: string;
   omp_session_id: string | null;
+  resume_phase: "preflight" | "implementation" | "pr" | null;
   state: RunState;
   pr_number: number | null;
   started_at: string;
@@ -95,20 +94,13 @@ export class RunClaimConflictError extends Error {
 export type BridgeStore = {
   claimRun(input: ClaimRunInput): ClaimRunResult;
   transition(issueId: string, expected: RunState[], next: RunState, patch?: RunPatch): RunRecord;
-  compareAndSetLastError(
-    issueId: string,
-    state: RunState,
-    expectedLastError: string | null,
-    nextLastError: string | null,
-  ): RunRecord | undefined;
   getByIssueId(issueId: string): RunRecord | undefined;
   getBySessionId(sessionId: string): RunRecord | undefined;
   listNonTerminal(): RunRecord[];
   close(): void;
 };
 
-const RECOVERABLE_STATES: RunState[] = ["blocked", "failed", "waiting_for_agent"];
-const NON_TERMINAL_STATES: RunState[] = ["queued", "preflight", "running", "waiting_for_agent", "pr_open", "review"];
+const NON_TERMINAL_STATES: RunState[] = ["queued", "preflight", "running", "waiting_for_agent", "pr_open"];
 
 function toRecord(row: RunRow | null): RunRecord | undefined {
   if (!row) return undefined;
@@ -122,6 +114,7 @@ function toRecord(row: RunRow | null): RunRecord | undefined {
     worktree: row.worktree,
     branch: row.branch,
     ompSessionId: row.omp_session_id,
+    resumePhase: row.resume_phase,
     state: row.state,
     prNumber: row.pr_number,
     startedAt: row.started_at,
@@ -162,7 +155,8 @@ export function openBridgeStore(filePath: string): BridgeStore {
             worktree TEXT NOT NULL,
             branch TEXT NOT NULL,
             omp_session_id TEXT,
-            state TEXT NOT NULL CHECK (state IN ('queued','preflight','running','waiting_for_agent','pr_open','review','completed','blocked','failed','cancelled')),
+            resume_phase TEXT CHECK (resume_phase IN ('preflight','implementation','pr') OR resume_phase IS NULL),
+            state TEXT NOT NULL CHECK (state IN ('queued','preflight','running','waiting_for_agent','pr_open','completed','cancelled')),
             pr_number INTEGER,
             started_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -204,14 +198,14 @@ export function openBridgeStore(filePath: string): BridgeStore {
             db.run("COMMIT");
             return { record: existing, claimed: false, recovered: false, conflict: false };
           }
-          if (input.recover && RECOVERABLE_STATES.includes(existing.state)) {
+          if (input.recover && existing.state === "waiting_for_agent") {
             const usedSession = getBySessionId(input.linearSessionId);
             if (usedSession && usedSession.linearIssueId !== input.linearIssueId) {
               throw new RunClaimConflictError(`Linear session ${input.linearSessionId} already owns ${usedSession.linearIssueId}`);
             }
             const updatedAt = new Date().toISOString();
             db.query<unknown, [string, string, string]>(
-              `UPDATE runs SET linear_session_id = ?, updated_at = ? WHERE linear_issue_id = ? AND state IN ('blocked','failed','waiting_for_agent')`,
+              `UPDATE runs SET linear_session_id = ?, updated_at = ? WHERE linear_issue_id = ? AND state = 'waiting_for_agent'`,
             ).run(input.linearSessionId, updatedAt, input.linearIssueId);
             const recovered = getByIssueId(input.linearIssueId);
             if (!recovered) throw new Error(`recovered run ${input.linearIssueId} disappeared`);
@@ -267,6 +261,7 @@ export function openBridgeStore(filePath: string): BridgeStore {
       if (patch.worktree !== undefined) append("worktree", patch.worktree);
       if (patch.branch !== undefined) append("branch", patch.branch);
       if (patch.ompSessionId !== undefined) append("omp_session_id", patch.ompSessionId);
+      if (patch.resumePhase !== undefined) append("resume_phase", patch.resumePhase);
       if (patch.prNumber !== undefined) append("pr_number", patch.prNumber);
       if (patch.lastError !== undefined) append("last_error", patch.lastError);
 
@@ -277,15 +272,6 @@ export function openBridgeStore(filePath: string): BridgeStore {
       const record = toRecord(row);
       if (!record) throw new StaleRunTransitionError(issueId, expected, next);
       return record;
-    },
-
-    compareAndSetLastError(issueId, state, expectedLastError, nextLastError) {
-      return toRecord(db.query<RunRow, [string | null, string, string, RunState, string | null]>(
-        `UPDATE runs
-         SET last_error = ?, updated_at = ?
-         WHERE linear_issue_id = ? AND state = ? AND last_error IS ?
-         RETURNING *`,
-      ).get(nextLastError, new Date().toISOString(), issueId, state, expectedLastError));
     },
 
     getByIssueId,

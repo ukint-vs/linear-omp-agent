@@ -2,11 +2,27 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, test } from "node:test";
+import { afterEach, test } from "bun:test";
 
 const originalFetch = globalThis.fetch;
-const temporaryDirectory = mkdtempSync(path.join(os.tmpdir(), "linear-api-test-"));
-const tokenStorePath = path.join(temporaryDirectory, "tokens.json");
+
+const repositoryRoot = mkdtempSync(path.join(os.tmpdir(), "linear-api-repository-"));
+const worktreeRoot = mkdtempSync(path.join(os.tmpdir(), "linear-api-worktrees-"));
+const ompSessionDirectory = mkdtempSync(path.join(os.tmpdir(), "linear-api-sessions-"));
+const bridgeStateDirectory = mkdtempSync(path.join(os.tmpdir(), "linear-api-bridge-state-"));
+const tokenDirectory = mkdtempSync(path.join(os.tmpdir(), "linear-api-tokens-"));
+const oauthStateDirectory = mkdtempSync(path.join(os.tmpdir(), "linear-api-oauth-state-"));
+const temporaryDirectories = [
+  repositoryRoot,
+  worktreeRoot,
+  ompSessionDirectory,
+  bridgeStateDirectory,
+  tokenDirectory,
+  oauthStateDirectory,
+];
+const tokenStorePath = path.join(tokenDirectory, "tokens.json");
+const stateStorePath = path.join(oauthStateDirectory, "states.json");
+const bridgeDbPath = path.join(bridgeStateDirectory, "bridge.sqlite");
 
 writeFileSync(tokenStorePath, JSON.stringify({
   default_app_user_id: "app-user",
@@ -26,13 +42,23 @@ Object.assign(process.env, {
   LINEAR_WEBHOOK_SECRET: "webhook",
   LINEAR_REDIRECT_URI: "https://example.com/linear/oauth/callback",
   BASE_URL: "https://example.com",
-  REPO_ROOT: temporaryDirectory,
+  REPO_ROOT: repositoryRoot,
+  WORKTREE_ROOT: worktreeRoot,
+  OMP_SESSION_DIR: ompSessionDirectory,
+  BRIDGE_DB_PATH: bridgeDbPath,
   TOKEN_STORE_PATH: tokenStorePath,
+  STATE_STORE_PATH: stateStorePath,
 });
 
-// Import only after the isolated token store exists; other test files can share the cached config/API modules.
 const { config } = await import("../src/config.js");
-Object.assign(config, { REPO_ROOT: temporaryDirectory, TOKEN_STORE_PATH: tokenStorePath });
+Object.assign(config, {
+  REPO_ROOT: repositoryRoot,
+  WORKTREE_ROOT: worktreeRoot,
+  OMP_SESSION_DIR: ompSessionDirectory,
+  BRIDGE_DB_PATH: bridgeDbPath,
+  TOKEN_STORE_PATH: tokenStorePath,
+  STATE_STORE_PATH: stateStorePath,
+});
 const { getIssueExecutionContext, setIssueState } = await import("../src/linear/api.js");
 
 afterEach(() => {
@@ -40,7 +66,11 @@ afterEach(() => {
 });
 
 // Bun can finish this file while another test file still uses the shared API module.
-process.once("exit", () => rmSync(temporaryDirectory, { recursive: true, force: true }));
+process.once("exit", () => {
+  for (const directory of temporaryDirectories) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 const state = (type: string, name = type) => ({ id: `state-${type}`, name, type });
 const pageInfo = (hasNextPage = false, endCursor: string | null = null) => ({ hasNextPage, endCursor });
 

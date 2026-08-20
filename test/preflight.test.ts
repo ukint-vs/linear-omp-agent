@@ -215,6 +215,7 @@ test("validates complete bare Specification paths with Markdown list prefixes", 
     "+ docs/specs/preflight.md#plus",
     "* docs/specs/preflight.md#star",
     "1. docs/specs/preflight.md#numbered",
+    "docs/specs/preflight.md?raw=1",
   ].join("\n");
 
   assert.deepEqual(extractSpecificationPaths(specification), [
@@ -223,6 +224,7 @@ test("validates complete bare Specification paths with Markdown list prefixes", 
     "docs/specs/preflight.md#plus",
     "docs/specs/preflight.md#star",
     "docs/specs/preflight.md#numbered",
+    "docs/specs/preflight.md?raw=1",
   ]);
   assert.deepEqual(await validateSpecificationPaths(worktree, specification), ["docs/specs/preflight.md"]);
 });
@@ -428,6 +430,8 @@ test("invokes issue-preflight explicitly, validates output, and disposes the eph
 
   assert.deepEqual(actual, expected);
   assert.equal(command.startsWith(`${OMP_PREFLIGHT_SKILL_COMMAND} `), true);
+  assert.deepEqual(command.match(/\/skill:[A-Za-z0-9_-]+/g), [OMP_PREFLIGHT_SKILL_COMMAND]);
+  assert.equal(command.includes("/skill:spec-drift"), false);
   assert.equal(buildOmpPreflightPrompt(issue(), []).startsWith(`${OMP_PREFLIGHT_SKILL_COMMAND} `), true);
   assert.equal(disposed, true);
 });
