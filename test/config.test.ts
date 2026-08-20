@@ -7,9 +7,6 @@ const execFileAsync = promisify(execFile);
 
 async function loadConfig(env: Record<string, string | undefined> = {}) {
   const { stdout } = await execFileAsync(process.execPath, [
-    "--import",
-    "tsx",
-    "--input-type=module",
     "--eval",
     `const { config, publicConfig } = await import("./src/config.ts");
 console.log(JSON.stringify({ config, publicConfig: publicConfig() }));`,
@@ -25,65 +22,73 @@ console.log(JSON.stringify({ config, publicConfig: publicConfig() }));`,
       INSTALL_SECRET: "",
       LINEAR_REDIRECT_URI: "https://example.com/linear/oauth/callback",
       BASE_URL: "https://example.com",
-      PI_WORKDIR: "/tmp",
-      PI_PROGRESS_DEBOUNCE_MS: "1234",
-      PI_PROGRESS_HEARTBEAT_MS: "5678",
-      PI_PROGRESS_LONG_TOOL_MS: "3456",
-      PI_TIMEOUT_MS: "9012",
+      REPO_ROOT: "/tmp/repo",
+      OMP_PROGRESS_DEBOUNCE_MS: "1234",
+      OMP_PROGRESS_HEARTBEAT_MS: "5678",
+      OMP_PROGRESS_LONG_TOOL_MS: "3456",
+      OMP_TIMEOUT_MS: "9012",
       ...env,
     },
   });
 
   return JSON.parse(stdout) as {
-    config: { PI_THEME: string; PI_PROGRESS_LONG_TOOL_MS: number };
+    config: {
+      BASE_BRANCH: string;
+      WORKTREE_ROOT: string;
+      OMP_SESSION_DIR: string;
+      BRIDGE_DB_PATH: string;
+      OMP_PROGRESS_LONG_TOOL_MS: number;
+      TOKEN_STORE_PATH: string;
+      STATE_STORE_PATH: string;
+    };
     publicConfig: {
-      piTheme: string;
-      piProgressDebounceMs: number;
-      piProgressHeartbeatMs: number;
-      piProgressLongToolMs: number;
-      piTimeoutMs: number;
+      repoRoot: string;
+      baseBranch: string;
+      worktreeRoot: string;
+      ompSessionDir: string;
+      bridgeDbPath: string;
+      ompProgressDebounceMs: number;
+      ompProgressHeartbeatMs: number;
+      ompProgressLongToolMs: number;
+      ompTimeoutMs: number;
     };
   };
 }
 
-test("PI_THEME defaults to light", async () => {
-  const result = await loadConfig({ PI_THEME: undefined });
+test("bridge paths and base branch have safe defaults", async () => {
+  const result = await loadConfig();
 
-  assert.equal(result.config.PI_THEME, "light");
+  assert.equal(result.config.BASE_BRANCH, "main");
+  assert.equal(result.config.WORKTREE_ROOT, "./data/worktrees");
+  assert.equal(result.config.OMP_SESSION_DIR, "./data/omp-sessions");
+  assert.equal(result.config.BRIDGE_DB_PATH, "./data/bridge.sqlite");
 });
 
-test("PI_THEME accepts custom theme names", async () => {
-  const result = await loadConfig({ PI_THEME: "nord" });
+test("publicConfig includes OMP bridge runtime settings", async () => {
+  const result = await loadConfig();
 
-  assert.equal(result.config.PI_THEME, "nord");
+  assert.equal(result.publicConfig.repoRoot, "/tmp/repo");
+  assert.equal(result.publicConfig.baseBranch, "main");
+  assert.equal(result.publicConfig.worktreeRoot, "./data/worktrees");
+  assert.equal(result.publicConfig.ompSessionDir, "./data/omp-sessions");
+  assert.equal(result.publicConfig.bridgeDbPath, "./data/bridge.sqlite");
+  assert.equal(result.publicConfig.ompProgressDebounceMs, 1234);
+  assert.equal(result.publicConfig.ompProgressHeartbeatMs, 5678);
+  assert.equal(result.publicConfig.ompProgressLongToolMs, 3456);
+  assert.equal(result.publicConfig.ompTimeoutMs, 9012);
 });
 
-test("empty PI_THEME falls back to light", async () => {
-  const result = await loadConfig({ PI_THEME: "" });
+test("OAuth stores remain distinct from bridge state", async () => {
+  const result = await loadConfig();
 
-  assert.equal(result.config.PI_THEME, "light");
+  assert.notEqual(result.config.TOKEN_STORE_PATH, result.config.BRIDGE_DB_PATH);
+  assert.notEqual(result.config.STATE_STORE_PATH, result.config.BRIDGE_DB_PATH);
 });
 
-test("publicConfig includes safe Pi runtime settings", async () => {
-  const result = await loadConfig({ PI_THEME: "custom-theme" });
+test("OMP_PROGRESS_LONG_TOOL_MS accepts custom values and zero", async () => {
+  const custom = await loadConfig({ OMP_PROGRESS_LONG_TOOL_MS: "45000" });
+  const disabled = await loadConfig({ OMP_PROGRESS_LONG_TOOL_MS: "0" });
 
-  assert.equal(result.publicConfig.piTheme, "custom-theme");
-  assert.equal(result.publicConfig.piProgressDebounceMs, 1234);
-  assert.equal(result.publicConfig.piProgressHeartbeatMs, 5678);
-  assert.equal(result.publicConfig.piProgressLongToolMs, 3456);
-  assert.equal(result.publicConfig.piTimeoutMs, 9012);
-});
-
-test("PI_PROGRESS_LONG_TOOL_MS defaults to 30000", async () => {
-  const result = await loadConfig({ PI_PROGRESS_LONG_TOOL_MS: undefined });
-
-  assert.equal(result.config.PI_PROGRESS_LONG_TOOL_MS, 30_000);
-});
-
-test("PI_PROGRESS_LONG_TOOL_MS accepts custom values and zero", async () => {
-  const custom = await loadConfig({ PI_PROGRESS_LONG_TOOL_MS: "45000" });
-  const disabled = await loadConfig({ PI_PROGRESS_LONG_TOOL_MS: "0" });
-
-  assert.equal(custom.config.PI_PROGRESS_LONG_TOOL_MS, 45_000);
-  assert.equal(disabled.config.PI_PROGRESS_LONG_TOOL_MS, 0);
+  assert.equal(custom.config.OMP_PROGRESS_LONG_TOOL_MS, 45_000);
+  assert.equal(disabled.config.OMP_PROGRESS_LONG_TOOL_MS, 0);
 });

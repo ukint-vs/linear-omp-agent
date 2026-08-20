@@ -1,30 +1,26 @@
-# Issue tracker: GitHub
+# Issue tracker: Linear
 
-Implementation issues for this repo live as GitHub issues. Use the `gh` CLI for all operations.
+Linear is the sole canonical tracker for implementation issues in this repository. Do not create, mirror, or update implementation work in GitHub Issues, and do not configure one-way or two-way synchronization between Linear issues and GitHub Issues.
 
-## Conventions
+## Source-of-truth boundaries
 
-- **Create an issue**: `gh issue create --title "..." --body "..."`. Use a heredoc for multi-line bodies.
-- **Read an issue**: `gh issue view <number> --comments`, filtering comments by `jq` and also fetching labels.
-- **List issues**: `gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'` with appropriate `--label` and `--state` filters.
-- **Comment on an issue**: `gh issue comment <number> --body "..."`
-- **Apply / remove labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
-- **Close**: `gh issue close <number> --comment "..."`
+- A Linear issue owns the implementation request, discussion, workflow status, and `Agent Task` contract.
+- The `Agent Task` body contains nonempty `Outcome`, `Context`, `Specification`, `Scope`, `Out of scope`, `Acceptance criteria`, `Verification`, and `Deliverable` sections.
+- Long-lived product and technical specifications remain repository documents under `docs/specs/`. An issue references those documents from `Specification`; it does not replace them.
+- When an issue and a repository specification disagree, stop for clarification rather than silently choosing one or editing the specification as part of implementation.
+- GitHub is only the feature-branch, pull-request, review, and merge surface. A branch or pull request is not a second issue record or an independent workflow-status authority.
 
-Infer the repo from `git remote -v` — `gh` does this automatically when run inside a clone.
+## Workflow status ownership
 
-## Pull requests as a triage surface
+- The execution bridge is the only automation that moves an eligible Linear issue from `Ready` to `In Progress`.
+- Linear's native GitHub integration owns pull-request lifecycle transitions into the existing review-category status and into `Done` after merge.
+- The bridge observes those review and completion transitions; it does not write a duplicate review status, mark an issue done from local state, merge a pull request, or deploy.
+- Human reviewers approve and merge pull requests. GitHub branch protection remains authoritative for approval and merge policy.
 
-**PRs as a request surface: no.**
+## Pull requests as a review surface
 
-This repo has no explicit convention treating external PRs as feature requests. Do not triage PRs as issues unless the user asks.
+Pull requests are not a request or triage surface. Do not convert an unsolicited pull request into an implementation issue unless the user explicitly asks for a Linear issue.
 
-GitHub shares one number space across issues and PRs, so a bare `#42` may be either — resolve with `gh pr view 42` and fall back to `gh issue view 42`.
+Every implementation pull request must reference its Linear identifier and issue URL so reviewers can evaluate the diff against the canonical `Agent Task` and linked files under `docs/specs/`. Review uses the Linear issue first for the requested implementation outcome and acceptance criteria, then the referenced repository specifications, branch/commit references, and the diff from the merge-base with `main`.
 
-## When a skill says "publish to the issue tracker"
-
-Create a GitHub issue.
-
-## When a skill says "fetch the relevant ticket"
-
-Run `gh issue view <number> --comments`.
+When a skill says to publish work to the issue tracker or fetch the relevant ticket, use Linear. GitHub Issues are outside this repository workflow.

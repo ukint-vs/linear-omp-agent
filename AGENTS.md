@@ -6,7 +6,7 @@ PRDs/specs live as local markdown under `docs/specs/<feature-slug>.md`; skills s
 
 ### Issue tracker
 
-Implementation issues are tracked in GitHub Issues using the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Linear is canonical for implementation issues and their `Agent Task` sections; repository specifications remain canonical under `docs/specs/`. GitHub is only the branch, pull-request, and review surface—never a parallel issue tracker or two-way sync target. See `docs/agents/issue-tracker.md`.
 
 ### Domain docs
 

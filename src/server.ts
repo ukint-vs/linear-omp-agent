@@ -2,49 +2,8 @@ import crypto from "node:crypto";
 import express, { type Request, type Response } from "express";
 import { config, publicConfig } from "./config.js";
 import { completeOAuthInstall, consumeOAuthState, createInstallUrl } from "./oauth.js";
-import { handleAgentSessionWebhook } from "./session-runner.js";
-import { isFreshWebhookTimestamp, verifyLinearSignature } from "./signature.js";
+import { handleLinearWebhookRequest } from "./linear/webhook.js";
 
-type LinearWebhookPayload = {
-  type?: string;
-  action?: string;
-  webhookTimestamp?: number;
-  agentSession?: {
-    id?: string;
-    issue?: {
-      identifier?: string;
-      title?: string;
-      url?: string;
-    };
-  };
-};
-
-function rawBody(req: Request): Buffer {
-  return Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-}
-
-function parseJsonBody(body: Buffer): unknown {
-  if (body.length === 0) return {};
-  return JSON.parse(body.toString("utf8"));
-}
-
-function logWebhook(payload: LinearWebhookPayload) {
-  const agentActivity = (payload as { agentActivity?: { content?: { type?: string; body?: string } } }).agentActivity;
-  console.log("linear webhook received", {
-    type: payload.type,
-    action: payload.action,
-    agentSessionId: payload.agentSession?.id,
-    issue: payload.agentSession?.issue?.identifier,
-    activityType: agentActivity?.content?.type,
-    activityBody: agentActivity?.content?.body?.slice(0, 120),
-  });
-}
-
-function handleAgentSessionEvent(payload: LinearWebhookPayload) {
-  void handleAgentSessionWebhook(payload).catch((error: Error) => {
-    console.error("failed to handle agent session webhook", { message: error.message });
-  });
-}
 
 function installSecretFromRequest(req: Request): string | undefined {
   const header = req.get("authorization");
@@ -68,7 +27,7 @@ export function createApp() {
   app.disable("x-powered-by");
 
   app.get("/healthz", (_req: Request, res: Response) => {
-    res.json({ ok: true, service: "linear-pi-agent" });
+    res.json({ ok: true, service: "linear-omp-agent" });
   });
 
   app.get("/linear/install", async (req: Request, res: Response, next: express.NextFunction) => {
@@ -109,7 +68,7 @@ export function createApp() {
 
       return res.type("text/plain").send(
         [
-          "Pi is installed in Linear.",
+          "OMP is installed in Linear.",
           `App user ID: ${install.viewerAppUserId}`,
           "You can close this tab.",
           "",
@@ -123,40 +82,24 @@ export function createApp() {
   app.post(
     "/linear/webhook",
     express.raw({ type: "application/json", limit: "1mb" }),
-    (req: Request, res: Response) => {
-      const body = rawBody(req);
-
-      if (!verifyLinearSignature(req.get("linear-signature"), body)) {
-        return res.status(401).json({ ok: false, error: "invalid_signature" });
-      }
-
-      let payload: LinearWebhookPayload;
-      try {
-        payload = parseJsonBody(body) as LinearWebhookPayload;
-      } catch {
-        return res.status(400).json({ ok: false, error: "invalid_json" });
-      }
-
-      if (!isFreshWebhookTimestamp(payload.webhookTimestamp)) {
-        return res.status(401).json({ ok: false, error: "stale_webhook" });
-      }
-
-      logWebhook(payload);
-      if (payload.type === "AgentSessionEvent") {
-        handleAgentSessionEvent(payload);
-      }
-
-      return res.status(200).json({ ok: true, accepted: payload.type === "AgentSessionEvent" });
-    },
+    handleLinearWebhookRequest,
   );
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ ok: false, error: "not_found" });
   });
 
-  app.use((error: Error, _req: Request, res: Response, _next: express.NextFunction) => {
+  app.use((
+    error: Error & { status?: number; statusCode?: number; type?: string },
+    _req: Request,
+    res: Response,
+    _next: express.NextFunction,
+  ) => {
     console.error("request failed", { name: error.name, message: error.message });
-    res.status(500).json({ ok: false, error: "internal_error" });
+    if (error.status === 413 || error.statusCode === 413 || error.type === "entity.too.large") {
+      return res.status(413).json({ ok: false, error: "payload_too_large" });
+    }
+    return res.status(500).json({ ok: false, error: "internal_error" });
   });
 
   return app;
@@ -165,6 +108,6 @@ export function createApp() {
 if (process.env.NODE_ENV !== "test") {
   const app = createApp();
   app.listen(config.PORT, config.HOST, () => {
-    console.log("linear pi agent listening", publicConfig());
+    console.log("linear OMP agent listening", publicConfig());
   });
 }

@@ -1,92 +1,122 @@
-# Linear Pi Agent
+# Linear OMP Agent
 
-Connect your own [`pi`](https://github.com/earendil-works/pi) coding agent to Linear. This service is one way to do that: Linear sends Agent Session events to this app, this app runs `pi` against your chosen repository, and progress/results are sent back to Linear.
+`linear-omp-agent` is a durable execution bridge between Linear Agent Sessions and the OMP SDK. It accepts signed Linear webhooks, claims one ready issue in SQLite, executes it in a locked Git worktree for one configured repository, and carries the result to a verified pull request.
 
-The agent service is intended to live in its own repository, separate from the application repository it operates on. Configure the target application repository with `PI_WORKDIR`.
+Linear is the canonical tracker for implementation work. Repository specifications stay under `docs/specs`. GitHub is used only for feature branches, pull requests, and human review.
 
-## Easy install with a coding agent
-
-If you want the easiest setup path, copy the contents of [`INSTALL.md`](./INSTALL.md) into your coding agent and ask it to follow the instructions. It will do the local setup steps it can do automatically and prompt you only for Linear setup, secrets, browser actions, or infrastructure details it cannot complete itself.
-
-## How it works
+## V1 execution contract
 
 ```text
-Linear Agent Session
-  -> webhook to this service
-  -> pi SDK session
-  -> target repository at PI_WORKDIR
-  -> progress/results back to Linear
+Ready Linear issue
+  -> signed Agent Session webhook
+  -> durable SQLite claim
+  -> preflight against current origin/main
+  -> locked issue worktree
+  -> OMP implementation and issue verification
+  -> one draft pull request
+  -> fresh OMP pull-request verification
+  -> ready pull request and human review
+  -> GitHub-confirmed merge plus Linear Done
+  -> clean worktree removal
 ```
 
-The service:
+V1 supports one Linear installation, one configured Git repository, the `origin` remote, and `BASE_BRANCH=main`. It has no scheduler or polling loop. Signed webhooks drive live lifecycle changes, and startup reconciliation recovers durable nonterminal runs.
 
-- exposes OAuth install and webhook endpoints for Linear
-- stores Linear OAuth tokens locally
-- keeps a persistent pi SDK session per Linear `agentSession.id`
-- supports follow-up prompts on active sessions
-- handles stop/cancel requests by aborting the pi session
-- redacts obvious secret-looking values from progress updates
-- deduplicates repeated progress updates and sends a configurable heartbeat during quiet long-running sessions
+The bridge does not create or synchronize GitHub Issues. It does not merge pull requests, push `main`, bypass branch protection, or run deployment actions.
 
-## Linear setup
+## Requirements
 
-Create a Linear OAuth application from:
+- Bun `>=1.3.14` available at `/opt/bun/bin/bun`
+- npm, Git, and GitHub CLI (`gh`)
+- a dedicated Unix user and group named `linear-omp-agent`
+- one target repository and a fine-grained GitHub credential scoped only to it
+- a public HTTPS URL that forwards Linear requests to `127.0.0.1:8787`
+- a Linear administrator for the OAuth app and native GitHub integration
+
+## Manual control-plane setup
+
+### Linear
+
+Create the OAuth application manually at:
 
 ```text
 Linear Settings -> API -> New OAuth app
 ```
 
-Use Linear's docs for the full details of OAuth apps, webhooks, and Agent Sessions:
-
-- OAuth: https://linear.app/developers/oauth-2-0-authentication
-- Webhooks: https://linear.app/developers/webhooks
-- Agent best practices: https://linear.app/developers/agent-best-practices
-
-At a high level, configure the app with these service URLs:
+Configure:
 
 | Linear setting | Value |
 | --- | --- |
 | OAuth callback URL | `https://your-domain.example/linear/oauth/callback` |
 | Webhook URL | `https://your-domain.example/linear/webhook` |
+| OAuth scopes | `read, write, app:assignable, app:mentionable` |
+| Webhook events | Agent Session and Issue |
 
-Required OAuth scopes:
+Do not grant the OAuth app the `admin` scope.
 
-```text
-read, write, app:assignable, app:mentionable
-```
+An administrator must also configure Linear's native GitHub integration before autonomous execution:
 
-Enable Agent Session events for the webhook.
+- a draft pull request keeps the issue In Progress
+- a ready, open pull request moves the issue to the workspace's existing review-category status
+- a merged pull request moves the issue to Done
+- a closed, unmerged pull request leaves or returns the issue to In Progress
 
-After the service is running, install the app by visiting:
+The bridge is the only writer for Ready to In Progress. The native integration owns review and completion workflow changes. Do not configure a second review status writer or GitHub Issues synchronization.
 
-```text
-https://your-domain.example/linear/install?install_secret=YOUR_INSTALL_SECRET
-```
+References:
 
-This redirects through Linear OAuth and stores the app token locally. `INSTALL_SECRET` protects the install endpoint so random visitors cannot start an install flow against your service.
+- https://linear.app/developers/oauth-2-0-authentication
+- https://linear.app/developers/webhooks
+- https://linear.app/developers/agent-best-practices
 
-## Requirements
+### GitHub
 
-- Node.js and npm
-- `pi` available to the service, or the pi SDK configured through dependencies
-- a public HTTPS URL that Linear can reach
-- a reverse proxy or tunnel forwarding public traffic to this service
-- a target repository for pi to operate on
+Use a fine-grained credential limited to the configured repository. Grant exactly:
 
-By default the service listens on `127.0.0.1:8787`. Expose these routes publicly:
+| Repository permission | Access |
+| --- | --- |
+| Metadata | Read |
+| Contents | Read and write |
+| Pull requests | Read and write |
 
-- `/linear/install`
-- `/linear/oauth/callback`
-- `/linear/webhook`
-- `/healthz` optional, for health checks
+Do not grant Issues, Actions, Deployments, Administration, organization, or account permissions.
 
-## Recommended hosting
+Protect `main` with a repository ruleset or branch protection rule that:
 
-I recommend running this on [exe.dev](https://exe.dev) or a small [Hetzner](https://www.hetzner.com/cloud/) VPS: something that can stay online, receive HTTPS webhooks from Linear, and access the repository you want `pi` to work on.
+- requires a pull request
+- requires at least one human approval
+- rejects force pushes
+- does not allow the `linear-omp-agent` identity to bypass the rule
+- does not give the service identity merge authority
+
+The service credential must be able to fetch `main`, push feature branches, create a draft pull request, inspect it, and mark it ready. A human with separate authority performs the merge.
+
+## Service identity and filesystem boundary
+
+Run the system service as `linear-omp-agent:linear-omp-agent`. Give this identity no login shell, no supplementary privileged groups, and no access to production secrets.
+
+Use this layout:
+
+| Path | Owner and mode | Purpose |
+| --- | --- | --- |
+| `/opt/linear-omp-agent` | `root:root`, not group/world writable | bridge code, dependencies, and `dist` |
+| `/etc/linear-omp-agent` | `root:linear-omp-agent`, `0750` | service configuration directory |
+| `/etc/linear-omp-agent/linear-omp-agent.env` | `root:linear-omp-agent`, `0640` | bridge, Linear, and approved non-production credentials |
+| `/var/lib/linear-omp-agent` | `linear-omp-agent:linear-omp-agent`, `0700` | systemd `StateDirectory` and service home |
+| `/var/lib/linear-omp-agent/repository` | service-owned, enclosed by the `0700` state directory | the single configured repository |
+| `/var/lib/linear-omp-agent/worktrees` | service-owned | issue worktrees |
+| `/var/lib/linear-omp-agent/omp-sessions` | service-owned | persistent OMP sessions |
+| `/var/lib/linear-omp-agent/state/bridge.sqlite` | service-owned | durable run state |
+| `/var/lib/linear-omp-agent/oauth/linear-tokens.json` | service-owned | Linear OAuth tokens |
+| `/var/lib/linear-omp-agent/oauth/oauth-states.json` | service-owned | short-lived OAuth state |
+
+Keep the environment file, OAuth files, OMP provider credentials, and GitHub CLI credential outside `REPO_ROOT` and `WORKTREE_ROOT`. Never put production secrets, production database credentials, deploy keys, environment dumps, or copied home-directory credentials in the target repository or an issue worktree.
+
+OMP sessions enable provider-visible secret obfuscation. Treat it as defense in depth only. Unix ownership, directory permissions, repository scope, and branch protection are the security boundary.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and fill in your values:
+Store the production environment at `/etc/linear-omp-agent/linear-omp-agent.env`:
 
 ```dotenv
 LINEAR_CLIENT_ID=
@@ -96,133 +126,122 @@ INSTALL_SECRET=
 LINEAR_REDIRECT_URI=https://your-domain.example/linear/oauth/callback
 BASE_URL=https://your-domain.example
 
-PI_WORKDIR=/path/to/your/app
-PI_COMMAND=pi
-PI_MODE=json
-PI_RUNNER=sdk
-PI_THEME=light
-PI_SESSION_DIR=./data/pi-sessions
-PI_PROGRESS_DEBOUNCE_MS=3000
-PI_PROGRESS_HEARTBEAT_MS=300000
-PI_PROGRESS_LONG_TOOL_MS=30000
-PI_TIMEOUT_MS=1800000
+REPO_ROOT=/var/lib/linear-omp-agent/repository
+BASE_BRANCH=main
+WORKTREE_ROOT=/var/lib/linear-omp-agent/worktrees
+OMP_SESSION_DIR=/var/lib/linear-omp-agent/omp-sessions
+BRIDGE_DB_PATH=/var/lib/linear-omp-agent/state/bridge.sqlite
+OMP_PROGRESS_DEBOUNCE_MS=3000
+OMP_PROGRESS_HEARTBEAT_MS=300000
+OMP_PROGRESS_LONG_TOOL_MS=30000
+OMP_TIMEOUT_MS=1800000
 
 HOST=127.0.0.1
 PORT=8787
-TOKEN_STORE_PATH=./data/linear-tokens.json
-STATE_STORE_PATH=./data/oauth-states.json
+TOKEN_STORE_PATH=/var/lib/linear-omp-agent/oauth/linear-tokens.json
+STATE_STORE_PATH=/var/lib/linear-omp-agent/oauth/oauth-states.json
 ```
 
-Important values:
+`INSTALL_SECRET` protects the OAuth install endpoint and must contain at least 16 characters. `LINEAR_REDIRECT_URI` must exactly match Linear. The database path and both OAuth JSON paths must remain distinct.
 
-- `BASE_URL` — public URL for this service, without a trailing slash
-- `LINEAR_REDIRECT_URI` — must exactly match the OAuth callback URL configured in Linear
-- `LINEAR_WEBHOOK_SECRET` — Linear webhook signing secret
-- `INSTALL_SECRET` — random secret for `/linear/install`; use at least 16 characters
-- `PI_WORKDIR` — the repository pi should work in
-- `PI_THEME` — Pi theme name for SDK runs; defaults to `light`, and custom theme names are allowed
-- `PI_SESSION_DIR` — persisted pi SDK session state
-- `PI_PROGRESS_DEBOUNCE_MS` — minimum delay between Linear progress activities
-- `PI_PROGRESS_HEARTBEAT_MS` — quiet interval before posting a "still working" progress heartbeat
-- `PI_PROGRESS_LONG_TOOL_MS` — minimum successful tool duration before posting completion progress; `0` disables completion updates
-- `TOKEN_STORE_PATH` / `STATE_STORE_PATH` — persisted Linear OAuth state
+## Build and exact checks
 
-Use absolute paths for token, state, and session storage in production.
-
-## Build and check
+Build and check the root-owned release from `/opt/linear-omp-agent`:
 
 ```bash
-npm install
-npm run typecheck
-npm run build
+/opt/bun/bin/bun --version
+cd /opt/linear-omp-agent
+sudo env PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin npm install
+sudo env PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin npm run typecheck
+sudo env PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin npm test
+sudo env PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin npm run build
 ```
 
-Health check:
+After the service, HTTPS route, and Linear OAuth installation are ready, run both smoke checks as the service identity with its protected environment:
 
 ```bash
-curl http://127.0.0.1:8787/healthz
+sudo -u linear-omp-agent -H env \
+  PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin \
+  sh -c 'set -a; . /etc/linear-omp-agent/linear-omp-agent.env; set +a; cd /opt/linear-omp-agent; npm run smoke:webhook; npm run smoke:linear'
 ```
 
-Smoke tests require configured secrets and/or a running service:
+`/opt/bun/bin/bun --version` must report at least `1.3.14`. Every install, typecheck, test, build, and smoke command must exit with status zero before enabling autonomous execution.
+
+## Install the systemd service
+
+The supplied unit runs as the dedicated service identity with:
+
+```text
+WorkingDirectory=/opt/linear-omp-agent
+EnvironmentFile=/etc/linear-omp-agent/linear-omp-agent.env
+HOME=/var/lib/linear-omp-agent
+ExecStart=/usr/bin/env bun dist/server.js
+```
+
+Install and start the system unit:
 
 ```bash
-npm run smoke:webhook
-npm run smoke:linear
+sudo install -Dm644 systemd/linear-omp-agent.service.template \
+  /etc/systemd/system/linear-omp-agent.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now linear-omp-agent
+sudo systemctl status linear-omp-agent --no-pager
 ```
 
-If a reverse proxy listens on another port, point the webhook smoke test at it:
+Inspect logs and the local health endpoint:
 
 ```bash
-WEBHOOK_SMOKE_URL=http://127.0.0.1:3000/linear/webhook npm run smoke:webhook
+sudo journalctl -u linear-omp-agent -n 100 --no-pager
+curl -fsS http://127.0.0.1:8787/healthz
 ```
 
-## Deploy with systemd
+Expose only these routes through HTTPS:
 
-Install/reload the user service:
+| Endpoint | Protection |
+| --- | --- |
+| `/healthz` | none; optional public health check |
+| `/linear/install` | `INSTALL_SECRET`; use only for installation |
+| `/linear/oauth/callback` | OAuth `state` |
+| `/linear/webhook` | Linear HMAC signature and timestamp |
 
-```bash
-npm install
-npm run typecheck
-npm run build
-install -Dm644 systemd/linear-pi-agent.service.template \
-  ~/.config/systemd/user/linear-pi-agent.service
-systemctl --user daemon-reload
-systemctl --user restart linear-pi-agent
-systemctl --user status linear-pi-agent
+Rate-limit `/linear/install` and invalid or noisy webhook traffic at the reverse proxy. Install the Linear app by visiting:
+
+```text
+https://your-domain.example/linear/install?install_secret=YOUR_INSTALL_SECRET
 ```
 
-Watch logs:
+## Startup reconciliation
 
-```bash
-journalctl --user -u linear-pi-agent -f
-```
+On service startup, the bridge reads every nonterminal run from `BRIDGE_DB_PATH`:
 
-Enable startup after host reboot:
+- `queued` and `preflight` runs resume only their safe preflight path
+- an interrupted `running` run becomes `waiting_for_agent`; the bridge requests explicit continuation and never duplicates the OMP turn
+- `waiting_for_agent` runs retain and validate their worktree, branch, OMP session, and pull request before requesting continuation
+- `pr_open` and `review` runs are reconciled against both Linear and GitHub
+- completion requires both Linear Done and a GitHub-confirmed merge
+- missing or mismatched durable artifacts make the run fail with recorded evidence
+- interrupted terminal cleanup is retried before the terminal state is recorded
 
-```bash
-systemctl --user enable linear-pi-agent
-loginctl enable-linger "$USER"
-```
+There is no periodic scheduler. If reconciliation requests continuation, respond through the existing Linear Agent Session.
+
+## Worktree retention and cleanup
+
+| Situation | Policy |
+| --- | --- |
+| Preflight result is not `READY` | remove the still-clean worktree and retain classification evidence |
+| `waiting_for_agent` or `failed` | retain the worktree for explicit recovery |
+| Draft, open, or review pull request | retain the worktree |
+| Pull request closed without merge | retain the worktree and require explicit continuation |
+| Clean cancellation | unlock and remove the worktree |
+| Dirty cancellation | retain the worktree and record manual-recovery evidence |
+| Linear Done plus GitHub-confirmed merge | unlock and remove the clean worktree, then record completion |
+
+Cleanup never uses a forced worktree removal, hard reset, branch overwrite, or force push. Resolve a dirty or mismatched worktree manually from the recorded evidence instead of deleting it.
 
 ## Repository layout
 
-- `src/` — TypeScript service source
-- `systemd/linear-pi-agent.service.template` — user systemd unit template
-- `.env.example` — configuration template
-- `data/` — local OAuth and pi session state, ignored by git
-- `dist/` — compiled output, ignored by git
-
-Ignored locally: `.env`, `data/*.json`, `data/pi-sessions/`, `dist/`, `node_modules/`, and logs.
-
-## Security notes
-
-This service gives Linear a path to run `pi` in `PI_WORKDIR`. Judge for yourself whether that is appropriate for your repository, workspace, users, and hosting environment.
-
-Important considerations:
-
-- Keep `INSTALL_SECRET` set. Without it, anyone who knows your service URL can visit `/linear/install` and start an OAuth install flow.
-- The webhook endpoint verifies Linear's signature with `LINEAR_WEBHOOK_SECRET`; knowing the public URL alone should not be enough to fake Linear webhooks.
-- Anyone who can use this Linear agent can ask `pi` to act in `PI_WORKDIR`. Treat Linear agent access like write access to that repository.
-- Run the service as a low-privilege user and avoid keeping unrelated secrets in the target repository.
-- Output redaction is best-effort. The service redacts obvious token-looking strings, but you should still avoid exposing secrets to the agent workspace.
-- Add rate limiting at your reverse proxy or hosting layer if the service is public, especially for `/linear/install` and `/linear/webhook`.
-
-Public endpoint expectations:
-
-| Endpoint | Protection | Notes |
-| --- | --- | --- |
-| `/healthz` | none | Safe to expose for uptime checks. |
-| `/linear/install` | `INSTALL_SECRET` | Use only during install; rate-limit this route. |
-| `/linear/oauth/callback` | OAuth `state` | Must stay public for Linear OAuth callback. |
-| `/linear/webhook` | Linear HMAC signature + timestamp | Must stay public for Linear; rate-limit invalid/noisy traffic at the proxy. |
-
-## Operational notes
-
-Active run and queue state is currently in memory. A Node/systemd restart can lose an active run or queued follow-up prompt, although OAuth tokens and pi session history are persisted on disk.
-
-## Roadmap
-
-- Multi-workspace support. The current implementation targets one Linear workspace/install.
-- Better Linear app/install management for multiple installations.
-- Commands for model switching, thinking-level switching, session restart, and related runtime controls.
-- Investigate support for installed slash commands or command-like actions that can be executed from Linear.
+- `src/`: TypeScript service source
+- `test/`: Bun behavior tests
+- `systemd/linear-omp-agent.service.template`: system systemd unit
+- `.env.example`: configuration reference
+- `dist/`: compiled output, ignored by Git
